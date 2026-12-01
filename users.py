@@ -940,6 +940,14 @@ def delete_user_full(
                 )
             ).delete(synchronize_session=False)
 
+        if (user.role or "").strip().lower() == "member":
+            db.query(models.NuveiRecurringAttempt).filter(
+                models.NuveiRecurringAttempt.user_id == user_id
+            ).delete(synchronize_session=False)
+            db.query(models.NuveiMembershipCard).filter(
+                models.NuveiMembershipCard.user_id == user_id
+            ).delete(synchronize_session=False)
+
         orders = db.query(models.Order).filter(models.Order.user_id == user_id).all()
 
         for order in orders:
