@@ -1247,7 +1247,9 @@ def secure_signup(
 
     welcome = None
     try:
-        welcome = send_welcome_member_notifications(db=db, user=user, trigger="nuvei_subscription_activation")
+        welcome = send_welcome_member_notifications(
+            db=db, user=user, trigger="nuvei_subscription_activation", nuvei_payment_id=payment.id
+        )
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -1294,7 +1296,7 @@ def _verify_three_ds(db: Session, attempt: NuveiRecurringAttempt, verify_type: s
     if payment:
         try:
             send_welcome_member_notifications(
-                db=db, user=user, trigger="nuvei_subscription_activation"
+                db=db, user=user, trigger="nuvei_subscription_activation", nuvei_payment_id=payment.id
             )
             db.commit()
         except Exception:
@@ -1430,6 +1432,7 @@ def register_token(
                     db=db,
                     user=user,
                     trigger="nuvei_subscription_activation",
+                    nuvei_payment_id=initial_debit["payment_id"],
                 )
                 db.commit()
             except Exception as exc:

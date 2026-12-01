@@ -1486,10 +1486,16 @@ def member_level_info(level: int | None):
     }
 
 
-def build_welcome_email_message(user: User, trigger: str = "membership_active"):
+def build_welcome_email_message(user: User, trigger: str = "membership_active", *, nuvei_attempt=None):
     level_info = member_level_info(user.membership_level)
     benefits = "\n".join(f"- {benefit}" for benefit in level_info["benefits"])
     is_nuvei = trigger.startswith("nuvei_")
+    receipt = ""
+    if is_nuvei and nuvei_attempt:
+        if nuvei_attempt.transaction_id:
+            receipt += f"\nID de transacción Nuvei: {nuvei_attempt.transaction_id}"
+        if nuvei_attempt.authorization_code:
+            receipt += f"\nCódigo de autorización: {nuvei_attempt.authorization_code}"
     payment_authorization = (
         "Al registrar tu tarjeta autorizaste a Nuvei a procesar el débito "
         "automático recurrente del valor de tu plan hasta que solicites su cancelación."
@@ -1506,7 +1512,7 @@ Bienvenido a Mayu Wellness Club.
 
 Tu membresía quedó activa en {level_info["name"]}.
 Valor mensual del plan: ${level_info["price"]:.2f} USD.
-El IVA aplicable está incluido en el valor final. No existe cuota de inscripción.
+El IVA aplicable está incluido en el valor final. No existe cuota de inscripción.{receipt}
 
 {payment_authorization}
 
@@ -1521,7 +1527,7 @@ Gracias por ser parte de Mayu Wellness Club.
 """
 
 
-def send_welcome_email(to_email: str, user: User, trigger: str = "membership_active"):
+def send_welcome_email(to_email: str, user: User, trigger: str = "membership_active", *, nuvei_attempt=None):
     if user.role == "ambassador":
         send_marketing_email(
             to_email=to_email,
@@ -1535,7 +1541,7 @@ def send_welcome_email(to_email: str, user: User, trigger: str = "membership_act
     send_marketing_email(
         to_email=to_email,
         subject=f"Bienvenido a Mayu Wellness Club - {level_info['name']}",
-        message=build_welcome_email_message(user, trigger=trigger),
+        message=build_welcome_email_message(user, trigger=trigger, nuvei_attempt=nuvei_attempt),
         image_url=None,
     )
 
@@ -1762,13 +1768,22 @@ def send_welcome_ambassador_notifications(db: Session, user: User, trigger: str 
     }
 
 
-def send_welcome_member_notifications(db: Session, user: User, trigger: str = "membership_active"):
+def send_welcome_member_notifications(db: Session, user: User, trigger: str = "membership_active", *, nuvei_payment_id=None):
     if not user or user.role != "member" or not user.membership_active:
         return {
             "sent": False,
             "reason": "Usuario no elegible para bienvenida",
         }
 
+    nuvei_attempt = None
+    if trigger.startswith("nuvei_") and nuvei_payment_id is not None:
+        nuvei_attempt = (
+            db.query(NuveiRecurringAttempt)
+            .filter_by(user_id=user.id, membership_payment_id=nuvei_payment_id, status_detail=3)
+            .filter(NuveiRecurringAttempt.status.in_(("success", "1")))
+            .order_by(NuveiRecurringAttempt.id.desc())
+            .first()
+        )
     level_info = member_level_info(user.membership_level)
     campaign_title = f"Bienvenida Mayu user:{user.id} level:{user.membership_level}"
     campaign = (
@@ -1878,7 +1893,7 @@ def send_welcome_member_notifications(db: Session, user: User, trigger: str = "m
 
     if not email_already_sent:
         try:
-            send_welcome_email(user.email, user, trigger=trigger)
+            send_welcome_email(user.email, user, trigger=trigger, nuvei_attempt=nuvei_attempt)
             email_sent = True
             add_marketing_event(
                 db=db,
