@@ -716,7 +716,12 @@ def full_delete_user(
             db, "order_delivery_history", "order_id", "orders", "user_id", user_id
         )
 
-        # 4. Pagos asociados a órdenes y usuario
+        # 4. Quitar primero los intentos y tarjetas Nuvei del socio.
+        # Los intentos referencian tanto las tarjetas como los pagos locales.
+        delete_if_table_exists(db, "nuvei_recurring_attempts", "user_id", user_id)
+        delete_if_table_exists(db, "nuvei_membership_cards", "user_id", user_id)
+
+        # Pagos asociados a órdenes y usuario
         if table_exists(db, "membership_payments") and column_exists(db, "membership_payments", "order_id"):
             if table_exists(db, "orders") and column_exists(db, "orders", "user_id"):
                 db.execute(
