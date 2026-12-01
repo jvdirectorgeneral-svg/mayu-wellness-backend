@@ -684,6 +684,7 @@ def save_card_from_payload(
     if not token:
         raise HTTPException(status_code=400, detail="Nuvei no devolvió token de tarjeta")
 
+    db.query(User.id).filter(User.id == user.id).with_for_update().one()
     fingerprint = _token_fingerprint(token)
     existing = db.query(NuveiMembershipCard).filter(
         (NuveiMembershipCard.token_fingerprint == fingerprint)
@@ -692,6 +693,12 @@ def save_card_from_payload(
     if existing and existing.user_id != user.id:
         raise HTTPException(status_code=409, detail="Token Nuvei ya pertenece a otro socio")
 
+    active = db.query(NuveiMembershipCard).filter_by(user_id=user.id, is_active=True)
+    if (not existing or not existing.is_active) and active.count() >= 5:
+        raise HTTPException(status_code=409, detail="Puedes guardar hasta 5 tarjetas activas")
+    previous = active.filter_by(is_default=True).first()
+    if previous is None:
+        make_default = True
     if make_default:
         (
             db.query(NuveiMembershipCard)
@@ -710,6 +717,10 @@ def save_card_from_payload(
             setattr(card, key, value)
     card.is_active = True
     card.is_default = make_default or card.is_default
+    card.deleted_at = None
+    if make_default and previous and previous.id != card.id:
+        for attr in ("next_debit_at", "last_debit_at", "failed_attempts"):
+            setattr(card, attr, getattr(previous, attr))
     # Persistimos únicamente metadatos permitidos. PAN nunca llega al backend;
     # el CVC del primer débito se usa en memoria y nunca pasa por esta función.
     card.raw_payload = json.dumps({"card": {"token_received": True, **card_data}})
@@ -1401,7 +1412,7 @@ def register_token(
 
     initial_debit = None
     welcome_sync = None
-    if payload.charge_initial:
+    if payload.charge_initial and not user.membership_active:
         month, year = current_cycle()
         initial_debit = run_nuvei_debit(
             db=db,
@@ -1480,6 +1491,10 @@ def delete_card(
         raise HTTPException(status_code=404, detail="Tarjeta no encontrada")
 
     user = resolve_user(db, current_user, card.user_id)
+    db.query(User.id).filter(User.id == user.id).with_for_update().one()
+    db.refresh(card)
+    if card.is_default and user.membership_active:
+        raise HTTPException(status_code=409, detail="Elige otra tarjeta principal antes de eliminar esta")
     response = nuvei_request(
         "POST",
         "/v2/card/delete/",
@@ -1494,6 +1509,37 @@ def delete_card(
     card.raw_payload = json.dumps({"delete_response": _sanitize(response)})
     db.commit()
     return {"message": "Tarjeta eliminada", "card_id": card.id, "nuvei": response}
+
+
+@router.post("/cards/{card_id}/default")
+def set_default_card(
+    card_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    user = resolve_user(db, current_user)
+    db.query(User.id).filter(User.id == user.id).with_for_update().one()
+    active = db.query(NuveiMembershipCard).filter_by(user_id=user.id, is_active=True)
+    card = active.filter_by(id=card_id).first()
+    if not card:
+        raise HTTPException(status_code=404, detail="Tarjeta no encontrada")
+    today = datetime.utcnow().date()
+    month, year = str(card.expiry_month or ""), str(card.expiry_year or "")
+    valid_expiry = (
+        month.isdigit() and year.isdigit() and len(year) in (2, 4)
+        and 1 <= int(month) <= 12
+        and (int(year) + (2000 if len(year) == 2 else 0), int(month)) >= (today.year, today.month)
+    )
+    if card.status != "valid" or not valid_expiry:
+        raise HTTPException(status_code=409, detail="Selecciona una tarjeta válida y no vencida")
+    previous = active.filter_by(is_default=True).first()
+    if previous and previous.id != card.id:
+        for attr in ("next_debit_at", "last_debit_at", "failed_attempts"):
+            setattr(card, attr, getattr(previous, attr))
+        previous.is_default = False
+    card.is_default = True
+    db.commit()
+    return {"message": "Tarjeta principal actualizada", "card_id": card.id}
 
 
 @router.post("/debit/run")
