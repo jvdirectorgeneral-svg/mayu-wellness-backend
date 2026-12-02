@@ -8,8 +8,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from calendar import monthrange
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from functools import wraps
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -50,6 +52,22 @@ MONTHLY_PRICES = {
     3: 62.00,
 }
 LIVE_SIGNUP_TEST_PRICES = {1: 1.00, 2: 2.00, 3: 3.00}
+MAYU_LIVE_CLIENT = "MAYU-PR-EC-CLIENT"
+MAYU_LIVE_SERVER = "MAYU-PR-EC-SERVER"
+_mayu_live_signup = ContextVar("mayu_live_signup", default=False)
+
+
+def _mayu_signup_route(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if not all(os.getenv(name, "").strip() for name in (MAYU_LIVE_CLIENT, MAYU_LIVE_SERVER)):
+            raise HTTPException(status_code=503, detail="Afiliación Mayu live no configurada")
+        token = _mayu_live_signup.set(True)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _mayu_live_signup.reset(token)
+    return wrapped
 
 
 def initial_signup_prices():
@@ -163,10 +181,14 @@ def resolve_user(db: Session, current_user: User, user_id: Optional[int] = None)
 
 
 def get_nuvei_mode():
+    if _mayu_live_signup.get():
+        return "production"
     return os.getenv("NUVEI_MODE", "sandbox").lower().strip()
 
 
 def get_cards_base_url():
+    if _mayu_live_signup.get():
+        return "https://ccapi.paymentez.com"
     custom = os.getenv("NUVEI_CARDS_BASE_URL")
     if custom:
         return custom.rstrip("/")
@@ -178,21 +200,29 @@ def get_cards_base_url():
 
 
 def get_server_app_code():
+    if _mayu_live_signup.get():
+        return MAYU_LIVE_SERVER
     value = os.getenv("NUVEI_SERVER_APP_CODE")
     return value.strip() if value else None
 
 
 def get_server_app_key():
+    if _mayu_live_signup.get():
+        return os.getenv(MAYU_LIVE_SERVER, "").strip() or None
     value = os.getenv("NUVEI_SERVER_APP_KEY")
     return value.strip() if value else None
 
 
 def get_client_app_code():
+    if _mayu_live_signup.get():
+        return MAYU_LIVE_CLIENT
     value = os.getenv("NUVEI_CLIENT_APP_CODE")
     return value.strip() if value else None
 
 
 def get_client_app_key():
+    if _mayu_live_signup.get():
+        return os.getenv(MAYU_LIVE_CLIENT, "").strip() or None
     value = os.getenv("NUVEI_CLIENT_APP_KEY")
     return value.strip() if value else None
 
@@ -998,6 +1028,7 @@ def client_config(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/signup/client-config")
+@_mayu_signup_route
 def signup_client_config(email: EmailStr, phone: str):
     """Configuracion publica de tokenizacion; no crea ningun registro MAYU."""
     normalized_email = email.strip().lower()
@@ -1110,6 +1141,7 @@ def _apply_three_ds_result(
 
 
 @router.post("/signup/activate", status_code=201)
+@_mayu_signup_route
 def secure_signup(
     payload: SecureSignupRequest,
     request: Request,
@@ -1223,6 +1255,7 @@ def secure_signup(
             request_payload=json.dumps({
                 "initial_products": payload.initial_products,
                 "live_signup_test": get_nuvei_mode() in {"live", "production"},
+                "mayu_live_signup": _mayu_live_signup.get(),
                 "ambassador_code": ambassador_code,
                 "three_ds": {"term_url_created": True, "browser_info_received": True},
             }),
@@ -1307,7 +1340,12 @@ def _verify_three_ds(db: Session, attempt: NuveiRecurringAttempt, verify_type: s
         "value": value,
         "more_info": True,
     }
-    response = nuvei_request("POST", "/v2/transaction/verify", body)
+    metadata = json.loads(attempt.request_payload or "{}")
+    token = _mayu_live_signup.set(metadata.get("mayu_live_signup") is True)
+    try:
+        response = nuvei_request("POST", "/v2/transaction/verify", body)
+    finally:
+        _mayu_live_signup.reset(token)
     payment, next_action = _apply_three_ds_result(db, attempt, response)
     db.commit()
     if payment:
@@ -1736,6 +1774,8 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
     dev_reference = str(transaction.get("dev_reference") or "")
     user_id = user_payload.get("id")
 
+    mayu_callback = transaction.get("application_code") == MAYU_LIVE_SERVER
+    token = _mayu_live_signup.set(mayu_callback)
     try:
         validate_webhook_signature(transaction, user_id)
     except HTTPException:
@@ -1750,6 +1790,8 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
         )
         db.commit()
         raise
+    finally:
+        _mayu_live_signup.reset(token)
 
     attempt = None
     if dev_reference:
@@ -1783,6 +1825,9 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
             "reason": "membership_attempt_not_found",
             "transaction_id": transaction_id or None,
         }
+
+    if mayu_callback != (json.loads(attempt.request_payload or "{}").get("mayu_live_signup") is True):
+        raise HTTPException(status_code=203, detail="La aplicación Nuvei no coincide con el intento")
 
     user = db.query(User).filter(User.id == attempt.user_id).first()
     callback_was_already_processed = False
