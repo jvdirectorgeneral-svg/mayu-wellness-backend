@@ -76,6 +76,7 @@ class MembershipUpdate(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+    team_access_code: Optional[str] = None
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -442,6 +443,15 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 
     if not password_ok:
         raise HTTPException(status_code=401, detail="Contraseña incorrecta")
+
+    role = str(getattr(db_user, "role", "") or "").strip().lower()
+    if role in STAFF_ROLES or role == "superadmin":
+        expected = os.environ.get("MAYU_TEAM_ACCESS_CODE", "").strip()
+        if expected and not secrets.compare_digest(
+            (payload.team_access_code or "").strip().encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
+            raise HTTPException(status_code=403, detail="Código Mayu Team inválido")
 
     token = create_access_token({
         "sub": str(db_user.id),
