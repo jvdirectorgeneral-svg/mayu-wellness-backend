@@ -595,9 +595,8 @@ def validate_webhook_signature(transaction: dict, user_id):
         raise HTTPException(status_code=203, detail="application_code Nuvei invalido")
     expected = None
     if transaction_id and app_code and user_id and app_key:
-        expected = hashlib.md5(
-            f"{transaction_id}_{app_code}_{user_id}_{app_key}".encode("utf-8")
-        ).hexdigest()
+        message = f"{transaction_id}_{app_code}_{user_id}".encode("utf-8")
+        expected = hmac.new(app_key.encode("utf-8"), message, hashlib.sha256).hexdigest()
     if not expected or not stoken or not hmac.compare_digest(str(stoken), expected):
         raise HTTPException(status_code=203, detail="stoken Nuvei inválido")
 
