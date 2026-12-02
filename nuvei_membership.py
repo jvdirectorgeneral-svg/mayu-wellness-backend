@@ -1711,6 +1711,47 @@ def cron_run(
     return {"message": "Cron Nuvei procesado", "dry_run": dry_run, "items": results}
 
 
+@router.post("/refund/full/{payment_id}", status_code=202)
+@_mayu_signup_route
+def request_full_mayu_refund(
+    payment_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    require_admin(current_user)
+    payment = db.query(MembershipPayment).filter_by(id=payment_id).with_for_update().one_or_none()
+    if not payment or payment.provider != "nuvei":
+        raise HTTPException(status_code=404, detail="Pago Nuvei no encontrado")
+    if payment.status != "subscription_paid":
+        raise HTTPException(status_code=409, detail="El pago no está disponible para reverso o ya se solicitó")
+    attempt = db.query(NuveiRecurringAttempt).filter_by(
+        membership_payment_id=payment_id, transaction_id=payment.paypal_order_id,
+    ).one_or_none()
+    if not attempt or not (
+        attempt.status in SUCCESS_STATUSES and attempt.status_detail == 3
+        and attempt.transaction_id
+        and json.loads(attempt.request_payload or "{}").get("mayu_live_signup") is True
+    ):
+        raise HTTPException(status_code=409, detail="No es un pago aprobado de Mayu en producción")
+    transaction_id = attempt.transaction_id
+    amount = payment.amount
+    payment.status = "refund_pending"
+    db.commit()  # Reservation survives a timeout; never resend automatically.
+    try:
+        provider = nuvei_request("POST", "/v2/transaction/refund/", {
+            "transaction": {"id": transaction_id}, "more_info": True,
+        })
+    except Exception:
+        return {"status": "refund_pending", "transaction_id": transaction_id, "amount": amount,
+                "message": "Respuesta no confirmada. Verifica en Nuvei y no repitas el reverso."}
+    audit = json.loads(payment.raw_payload or "{}")
+    audit["mayu_full_refund_response"] = _sanitize(provider)
+    payment.raw_payload = json.dumps(audit)
+    db.commit()
+    return {"status": "refund_pending", "transaction_id": transaction_id, "amount": amount,
+            "message": "Solicitud enviada. Confirma el estado final en Nuvei; no la repitas."}
+
+
 @router.post("/refund")
 def refund(
     payload: RefundRequest,
