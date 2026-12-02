@@ -49,6 +49,11 @@ MONTHLY_PRICES = {
     2: 52.00,
     3: 62.00,
 }
+LIVE_SIGNUP_TEST_PRICES = {1: 1.00, 2: 2.00, 3: 3.00}
+
+
+def initial_signup_prices():
+    return LIVE_SIGNUP_TEST_PRICES if get_nuvei_mode() in {"live", "production"} else MONTHLY_PRICES
 
 DEFAULT_NUVEI_VAT_PERCENTAGE = Decimal("15")
 
@@ -812,6 +817,14 @@ def create_payment_from_success(
     return payment
 
 
+def has_live_signup_test(db: Session, user_id: int) -> bool:
+    return db.query(NuveiRecurringAttempt.id).filter(
+        NuveiRecurringAttempt.user_id == user_id,
+        NuveiRecurringAttempt.attempt_type == "subscription",
+        NuveiRecurringAttempt.request_payload.contains('"live_signup_test": true'),
+    ).first() is not None
+
+
 def run_nuvei_debit(
     db: Session,
     user: User,
@@ -823,6 +836,8 @@ def run_nuvei_debit(
     force: bool = False,
     attempt_type: str = "subscription_renewal",
 ):
+    if has_live_signup_test(db, user.id):
+        return {"skipped": True, "reason": "Débitos automáticos pausados para esta afiliación de prueba"}
     if not force and has_successful_payment_for_cycle(db, user.id, month, year):
         return {
             "skipped": True,
@@ -989,6 +1004,7 @@ def signup_client_config(email: EmailStr, phone: str):
     temporary_id = signup_nuvei_user_id(normalized_email, phone)
     return {
         "mode": get_nuvei_mode(),
+        "initial_signup_prices": initial_signup_prices(),
         "client_app_code": get_client_app_code(),
         "client_app_key": get_client_app_key(),
         "user": {"id": temporary_id, "email": normalized_email, "phone": phone.strip()},
@@ -1172,7 +1188,7 @@ def secure_signup(
             "nuvei_user_id": external_nuvei_user_id,
         })
         month, year = current_cycle()
-        amount = MONTHLY_PRICES[payload.membership_level]
+        amount = initial_signup_prices()[payload.membership_level]
         dev_reference = f"MWC-NUVEI-SIGNUP-{user.id}-{int(time.time())}"
         state = _three_ds_state(dev_reference)
         request_body = {
@@ -1206,6 +1222,7 @@ def secure_signup(
             status="created",
             request_payload=json.dumps({
                 "initial_products": payload.initial_products,
+                "live_signup_test": get_nuvei_mode() in {"live", "production"},
                 "ambassador_code": ambassador_code,
                 "three_ds": {"term_url_created": True, "browser_info_received": True},
             }),
@@ -1630,7 +1647,9 @@ def cron_run(
             "has_card": True,
             "due_today": due_date <= today,
         }
-        if int(card.failed_attempts or 0) >= get_max_retry_attempts():
+        if has_live_signup_test(db, user.id):
+            item["status"] = "skipped_live_signup_test"
+        elif int(card.failed_attempts or 0) >= get_max_retry_attempts():
             item["status"] = "skipped_retry_limit"
         elif due_date > today:
             item["status"] = "skipped_not_due"
