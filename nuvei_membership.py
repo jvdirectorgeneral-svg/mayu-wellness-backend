@@ -52,7 +52,6 @@ MONTHLY_PRICES = {
     2: 52.00,
     3: 62.00,
 }
-LIVE_SIGNUP_TEST_PRICES = {1: 1.00, 2: 2.00, 3: 3.00}
 MAYU_LIVE_CLIENT = "MAYU-PR-EC-CLIENT"
 MAYU_LIVE_SERVER = "MAYU-PR-EC-SERVER"
 _mayu_live_signup = ContextVar("mayu_live_signup", default=False)
@@ -72,7 +71,7 @@ def _mayu_signup_route(function):
 
 
 def initial_signup_prices():
-    return LIVE_SIGNUP_TEST_PRICES if get_nuvei_mode() in {"live", "production"} else MONTHLY_PRICES
+    return MONTHLY_PRICES
 
 DEFAULT_NUVEI_VAT_PERCENTAGE = Decimal("15")
 
@@ -123,6 +122,7 @@ class SecureSignupRequest(BaseModel):
     accepted_privacy_policy: bool = False
     accepted_digital_policy: bool = False
     membership_level: int
+    confirmed_initial_amount: Decimal
     initial_products: list[str] = Field(default_factory=list)
     token: str
     status: str = "valid"
@@ -859,8 +859,19 @@ def notify_nuvei_attempt(event, attempt, status=None):
 def has_live_signup_test(db: Session, user_id: int) -> bool:
     return db.query(NuveiRecurringAttempt.id).filter(
         NuveiRecurringAttempt.user_id == user_id,
+        (NuveiRecurringAttempt.transaction_id.in_(("MD-18353122", "MD-18353373")))
+        | ((NuveiRecurringAttempt.attempt_type == "subscription")
+           & NuveiRecurringAttempt.request_payload.contains('"live_signup_test": true')),
+    ).first() is not None
+
+
+def is_mayu_live_membership_card(db: Session, user_id: int, card_id: int) -> bool:
+    return db.query(NuveiRecurringAttempt.id).filter(
+        NuveiRecurringAttempt.user_id == user_id,
+        NuveiRecurringAttempt.card_id == card_id,
         NuveiRecurringAttempt.attempt_type == "subscription",
-        NuveiRecurringAttempt.request_payload.contains('"live_signup_test": true'),
+        NuveiRecurringAttempt.membership_payment_id.is_not(None),
+        NuveiRecurringAttempt.request_payload.contains('"mayu_live_signup": true'),
     ).first() is not None
 
 
@@ -877,6 +888,23 @@ def run_nuvei_debit(
 ):
     if has_live_signup_test(db, user.id):
         return {"skipped": True, "reason": "Débitos automáticos pausados para esta afiliación de prueba"}
+    if not _mayu_live_signup.get() and is_mayu_live_membership_card(db, user.id, card.id):
+        return _mayu_signup_route(run_nuvei_debit)(
+            db, user, card, month, year, amount, description, False, attempt_type,
+        )
+    live_renewal = _mayu_live_signup.get()
+    if live_renewal:
+        db.query(User.id).filter_by(id=user.id).with_for_update().one()
+        db.refresh(card)
+        due_date = monthly_due_date(card, card.next_debit_at.date()) if card.next_debit_at else None
+        if (card.user_id != user.id or not card.is_active or not card.is_default
+                or not due_date or due_date > datetime.utcnow().date()
+                or (month, year) != cycle_from_date(due_date)):
+            return {"skipped": True, "reason": "La tarjeta o el ciclo no está habilitado para este débito"}
+        if db.query(NuveiRecurringAttempt.id).filter_by(
+            user_id=user.id, attempt_type="subscription_renewal", month=month, year=year,
+        ).first():
+            return {"skipped": True, "reason": "Ya existe un intento para este ciclo de producción"}
     if not force and has_successful_payment_for_cycle(db, user.id, month, year):
         return {
             "skipped": True,
@@ -890,7 +918,10 @@ def run_nuvei_debit(
     if amount is not None and float(amount) != expected_amount:
         raise HTTPException(status_code=400, detail="El monto debe coincidir con la mensualidad del plan")
     amount = expected_amount
-    dev_reference = f"MWC-NUVEI-{user.id}-{year}{month:02d}-{int(time.time())}"
+    dev_reference = (
+        f"MWC-MAYU-MONTHLY-{user.id}-{year}{month:02d}"
+        if live_renewal else f"MWC-NUVEI-{user.id}-{year}{month:02d}-{int(time.time())}"
+    )
     request_body = {
         "user": {
             "id": nuvei_user_id_for_card(user, card),
@@ -917,17 +948,23 @@ def run_nuvei_debit(
         year=year,
         attempt_type=attempt_type,
         status="created",
-        request_payload=json.dumps(_sanitize(request_body)),
+        request_payload=json.dumps({**_sanitize(request_body), "mayu_live_signup": live_renewal}),
         due_date=datetime(year, month, 1),
     )
     db.add(attempt)
     db.flush()
+    if live_renewal:
+        db.commit()  # Reserve the cycle before requesting a real debit.
 
     try:
         response = nuvei_request("POST", "/v2/transaction/debit/", request_body)
     except Exception:
         notify_nuvei_attempt("Débito Nuvei: resultado no confirmado", attempt, "sin respuesta confirmada")
         raise
+    if live_renewal:
+        db.refresh(attempt, with_for_update=True)
+        if attempt.membership_payment_id:
+            return {"skipped": False, "success": True, "payment_id": attempt.membership_payment_id}
     transaction = response.get("transaction") or response
     attempt.response_payload = json.dumps(_sanitize(response))
     attempt.transaction_id = transaction.get("id")
@@ -1074,7 +1111,13 @@ def _complete_initial_signup(
 
     metadata = json.loads(attempt.request_payload or "{}")
     payment = create_payment_from_success(db, user, attempt, response)
-    advance_card_after_success(card, datetime.utcnow())
+    now = datetime.utcnow()
+    if metadata.get("mayu_live_signup") and not metadata.get("live_signup_test"):
+        card.last_debit_at = now
+        card.next_debit_at = datetime.combine(add_months(now.date()), datetime.min.time())
+        card.failed_attempts = 0
+    else:
+        advance_card_after_success(card, now)
 
     selection = get_or_create_monthly_selection(db, user, attempt.month, attempt.year)
     if selection:
@@ -1184,6 +1227,8 @@ def secure_signup(
         raise HTTPException(status_code=400, detail="Debes aceptar todas las politicas obligatorias")
     if payload.membership_level not in MONTHLY_PRICES:
         raise HTTPException(status_code=400, detail="Nivel de membresia invalido")
+    if payload.confirmed_initial_amount != Decimal(str(MONTHLY_PRICES[payload.membership_level])):
+        raise HTTPException(status_code=409, detail="El importe cambió. Recarga la afiliación antes de pagar.")
     if get_nuvei_mode() in {"production", "live"} and not payload.cvc:
         raise HTTPException(status_code=400, detail="CVC requerido para el primer pago 3DS")
     if get_nuvei_mode() in {"production", "live"} and not payload.browser_info:
@@ -1270,7 +1315,6 @@ def secure_signup(
             status="created",
             request_payload=json.dumps({
                 "initial_products": payload.initial_products,
-                "live_signup_test": get_nuvei_mode() in {"live", "production"},
                 "mayu_live_signup": _mayu_live_signup.get(),
                 "ambassador_code": ambassador_code,
                 "three_ds": {"term_url_created": True, "browser_info_received": True},
@@ -1712,7 +1756,11 @@ def cron_run(
         # Never use an old accelerated sandbox date before a full month
         # has passed since the last successful debit. Failed attempts do not
         # update last_debit_at, so daily retries after the due date still work.
-        due_date = monthly_due_date(card, due_date)
+        live_card = is_mayu_live_membership_card(db, user.id, card.id)
+        if live_card and card.last_debit_at:
+            due_date = max(due_date, add_months(card.last_debit_at.date(), 1))
+        else:
+            due_date = monthly_due_date(card, due_date)
         month, year = cycle_from_date(due_date)
         item = {
             "user_id": user.id,
@@ -1724,6 +1772,8 @@ def cron_run(
         }
         if has_live_signup_test(db, user.id):
             item["status"] = "skipped_live_signup_test"
+        elif not live_card:
+            item["status"] = "skipped_non_production_card"
         elif int(card.failed_attempts or 0) >= get_max_retry_attempts():
             item["status"] = "skipped_retry_limit"
         elif due_date > today:
@@ -1919,7 +1969,7 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=203, detail="La aplicación Nuvei no coincide con el intento")
 
     manual_once = mayu_callback and json.loads(attempt.request_payload or "{}").get("manual_once") is True
-    if manual_once:
+    if mayu_callback and (manual_once or attempt.dev_reference.startswith("MWC-MAYU-MONTHLY-")):
         attempt = db.query(NuveiRecurringAttempt).filter_by(id=attempt.id).populate_existing().with_for_update().one()
         if attempt.membership_payment_id:
             return {"status": "ok", "payment_id": attempt.membership_payment_id, "already_processed": True}
@@ -1959,7 +2009,11 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
         was_already_reconciled = attempt.membership_payment_id is not None
         payment = create_payment_from_success(db, user, attempt, {"transaction": transaction})
         if attempt.card and not was_already_reconciled and not manual_once:
-            advance_card_after_success(attempt.card, attempt.charged_at)
+            token = _mayu_live_signup.set(mayu_callback)
+            try:
+                advance_card_after_success(attempt.card, attempt.charged_at)
+            finally:
+                _mayu_live_signup.reset(token)
         if payment.payment_type == "subscription_renewal" and not payment.admin_verified:
             reconcile_subscription_renewal(db, payment, sync_wallet=True)
         try:
