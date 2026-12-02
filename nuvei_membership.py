@@ -1829,6 +1829,12 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
     if mayu_callback != (json.loads(attempt.request_payload or "{}").get("mayu_live_signup") is True):
         raise HTTPException(status_code=203, detail="La aplicación Nuvei no coincide con el intento")
 
+    manual_once = mayu_callback and json.loads(attempt.request_payload or "{}").get("manual_once") is True
+    if manual_once:
+        attempt = db.query(NuveiRecurringAttempt).filter_by(id=attempt.id).populate_existing().with_for_update().one()
+        if attempt.membership_payment_id:
+            return {"status": "ok", "payment_id": attempt.membership_payment_id, "already_processed": True}
+
     user = db.query(User).filter(User.id == attempt.user_id).first()
     callback_was_already_processed = False
     if user:
@@ -1862,7 +1868,7 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
             raise HTTPException(status_code=409, detail="Monto del webhook no coincide")
         was_already_reconciled = attempt.membership_payment_id is not None
         payment = create_payment_from_success(db, user, attempt, {"transaction": transaction})
-        if attempt.card and not was_already_reconciled:
+        if attempt.card and not was_already_reconciled and not manual_once:
             advance_card_after_success(attempt.card, attempt.charged_at)
         if payment.payment_type == "subscription_renewal" and not payment.admin_verified:
             reconcile_subscription_renewal(db, payment, sync_wallet=True)
@@ -1880,7 +1886,7 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
             )
         except Exception:
             pass
-    elif user and attempt:
+    elif user and attempt and not manual_once:
         attempt.next_retry_at = datetime.utcnow() + timedelta(days=1)
         if attempt.card and not callback_was_already_processed:
             schedule_card_retry(attempt.card)
