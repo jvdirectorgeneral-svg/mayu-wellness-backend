@@ -217,8 +217,9 @@ def get_admin_notification_emails(db: Session):
     return normalize_admin_email_list(os.getenv("ADMIN_NOTIFICATION_EMAIL"))
 
 
-def send_admin_notification_email(db: Session, subject: str, message: str):
+def send_admin_notification_email(db: Session, subject: str, message: str, *, extra_recipients=()):
     recipients = get_admin_notification_emails(db)
+    recipients = list(dict.fromkeys([*recipients, *extra_recipients]))
     result = {
         "sent": False,
         "recipients": recipients,
@@ -472,7 +473,12 @@ def notify_admin_member_payment_event(
         event_label=event_label,
     )
 
-    result = send_admin_notification_email(db, subject, message)
+    result = send_admin_notification_email(
+        db, subject, message,
+        extra_recipients=normalize_admin_email_list(
+            os.getenv("MAYU_PAYMENT_OPERATIONS_EMAIL", "juliorenatovicencio@gmail.com")
+        ),
+    )
 
     campaign = MarketingCampaign(
         title=campaign_title,

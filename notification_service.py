@@ -8,6 +8,30 @@ from sqlalchemy.orm import Session
 import models
 from marketing import send_push_to_latest_user_token
 
+
+def notify_mayu_payment_operations(
+    event: str, *, transaction_id=None, authorization_code=None,
+    payment_id=None, reference=None, amount=None, currency="USD",
+    status=None, order_code=None, tracking_number=None,
+):
+    """Internal notice. Only explicit operational fields; never provider payloads."""
+    recipient = os.getenv("MAYU_PAYMENT_OPERATIONS_EMAIL", "juliorenatovicencio@gmail.com").strip()
+    fields = {
+        "ID de transacción Nuvei": transaction_id,
+        "Código de autorización": authorization_code,
+        "Pago Mayu": payment_id,
+        "Referencia": reference,
+        "Importe": f"{float(amount):.2f} {currency}" if amount is not None else None,
+        "Estado": status,
+        "Orden": order_code,
+        "Guía": tracking_number,
+    }
+    body = "".join(
+        f"<li><strong>{label}:</strong> {html.escape(str(value))}</li>"
+        for label, value in fields.items() if value is not None and value != ""
+    )
+    return safe_send_email(recipient, f"Mayu Wellness Club: {event}", f"<ul>{body}</ul>")
+
 MAYU_EMAIL_LOGO_URL = os.getenv(
     "MAYU_EMAIL_LOGO_URL",
     "https://mayuwellnesclub.com/mayu-email-logo.png",

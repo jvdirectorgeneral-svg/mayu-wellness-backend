@@ -69,6 +69,7 @@ def send_once():
         try:
             response = nuvei.nuvei_request("POST", "/v2/transaction/debit/", payload)
         except Exception:
+            nuvei.notify_nuvei_attempt("Renovación de prueba: resultado no confirmado", attempt)
             raise SystemExit("Respuesta no confirmada. No reintente: revise " + REFERENCE) from None
         tx = response.get("transaction") or response
         attempt = db.query(NuveiRecurringAttempt).filter_by(id=attempt_id).with_for_update().one()
@@ -85,6 +86,7 @@ def send_once():
                 payment = nuvei.create_payment_from_success(db, user, attempt, response)
                 nuvei.reconcile_subscription_renewal(db, payment, sync_wallet=True)
         db.commit()
+        nuvei.notify_nuvei_attempt("Resultado de renovación de prueba", attempt)
         print(f"Estado Nuvei: {attempt.status}. Referencia: {REFERENCE}. No reintentar.")
 
 

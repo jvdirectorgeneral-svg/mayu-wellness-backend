@@ -23,6 +23,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from database import get_db
 from dependencies import get_current_user
 from marketing import notify_admin_member_payment_event, send_welcome_member_notifications
+from notification_service import notify_mayu_payment_operations
 from marketing_contacts import upsert_marketing_contact
 from auth import SECRET_KEY, hash_password
 from renewal_processing import reconcile_subscription_renewal
@@ -846,6 +847,15 @@ def create_payment_from_success(
     return payment
 
 
+def notify_nuvei_attempt(event, attempt, status=None):
+    return notify_mayu_payment_operations(
+        event, transaction_id=attempt.transaction_id,
+        authorization_code=attempt.authorization_code, payment_id=attempt.membership_payment_id,
+        reference=attempt.dev_reference, amount=attempt.amount, currency=attempt.currency,
+        status=status or attempt.status,
+    )
+
+
 def has_live_signup_test(db: Session, user_id: int) -> bool:
     return db.query(NuveiRecurringAttempt.id).filter(
         NuveiRecurringAttempt.user_id == user_id,
@@ -913,7 +923,11 @@ def run_nuvei_debit(
     db.add(attempt)
     db.flush()
 
-    response = nuvei_request("POST", "/v2/transaction/debit/", request_body)
+    try:
+        response = nuvei_request("POST", "/v2/transaction/debit/", request_body)
+    except Exception:
+        notify_nuvei_attempt("Débito Nuvei: resultado no confirmado", attempt, "sin respuesta confirmada")
+        raise
     transaction = response.get("transaction") or response
     attempt.response_payload = json.dumps(_sanitize(response))
     attempt.transaction_id = transaction.get("id")
@@ -980,6 +994,9 @@ def run_nuvei_debit(
             )
 
     db.commit()
+
+    if not payment:
+        notify_nuvei_attempt("Débito Nuvei no aprobado o pendiente", attempt)
 
     return {
         "skipped": False,
@@ -1262,7 +1279,11 @@ def secure_signup(
         )
         db.add(attempt)
         db.flush()
-        response = nuvei_request("POST", "/v2/transaction/debit/", request_body)
+        try:
+            response = nuvei_request("POST", "/v2/transaction/debit/", request_body)
+        except Exception:
+            notify_nuvei_attempt("Afiliación Nuvei: resultado no confirmado", attempt, "sin respuesta confirmada")
+            raise
         transaction = response.get("transaction") or response
         payment, next_action = _apply_three_ds_result(db, attempt, response)
 
@@ -1272,9 +1293,11 @@ def secure_signup(
 
         if next_action:
             db.commit()
+            notify_nuvei_attempt("Afiliación Nuvei pendiente de 3DS", attempt)
             return JSONResponse(status_code=202, content=next_action)
 
         if not payment:
+            notify_nuvei_attempt("Afiliación Nuvei no aprobada", attempt)
             db.rollback()
             raise HTTPException(
                 status_code=402,
@@ -1303,6 +1326,13 @@ def secure_signup(
     except Exception as exc:
         db.rollback()
         welcome = {"sent": False, "error": str(exc)}
+    try:
+        notify_admin_member_payment_event(
+            db=db, user=user, payment=payment, trigger="nuvei_subscription_activation",
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
     return {
         "id": user.id, "name": user.name, "email": user.email,
         "membership_level": user.membership_level, "membership_active": user.membership_active,
@@ -1355,6 +1385,13 @@ def _verify_three_ds(db: Session, attempt: NuveiRecurringAttempt, verify_type: s
             db.commit()
         except Exception:
             db.rollback()
+        try:
+            notify_admin_member_payment_event(
+                db=db, user=user, payment=payment, trigger="nuvei_subscription_activation",
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
         return {"success": True, "payment_id": payment.id, "status_detail": 3}
     if next_action:
         return next_action
@@ -1368,6 +1405,7 @@ def _verify_three_ds(db: Session, attempt: NuveiRecurringAttempt, verify_type: s
         metadata={"status": attempt.status, "status_detail": attempt.status_detail},
     )
     db.commit()
+    notify_nuvei_attempt("Afiliación Nuvei: verificación 3DS no aprobada", attempt)
     raise HTTPException(status_code=402, detail="Verificación 3DS no aprobada")
 
 
@@ -1741,12 +1779,14 @@ def request_full_mayu_refund(
             "transaction": {"id": transaction_id}, "more_info": True,
         })
     except Exception:
+        notify_nuvei_attempt("Reverso Nuvei: resultado no confirmado", attempt, "refund_pending")
         return {"status": "refund_pending", "transaction_id": transaction_id, "amount": amount,
                 "message": "Respuesta no confirmada. Verifica en Nuvei y no repitas el reverso."}
     audit = json.loads(payment.raw_payload or "{}")
     audit["mayu_full_refund_response"] = _sanitize(provider)
     payment.raw_payload = json.dumps(audit)
     db.commit()
+    notify_nuvei_attempt("Reverso Nuvei solicitado", attempt, "refund_pending")
     return {"status": "refund_pending", "transaction_id": transaction_id, "amount": amount,
             "message": "Solicitud enviada. Confirma el estado final en Nuvei; no la repitas."}
 
@@ -1783,6 +1823,15 @@ def refund(
         payment.raw_payload = json.dumps({"last_refund": _sanitize(response)})
         db.commit()
 
+    original = db.query(NuveiRecurringAttempt).filter_by(transaction_id=transaction_id).first()
+    notify_mayu_payment_operations(
+        "Resultado de reverso Nuvei",
+        transaction_id=transaction_id,
+        authorization_code=original.authorization_code if original else None,
+        payment_id=payment.id if payment else None,
+        amount=payload.amount if payload.amount is not None else (payment.amount if payment else None),
+        status="refunded" if is_nuvei_success(response) else "confirmar en Nuvei",
+    )
     return {"message": "Reverso solicitado a Nuvei", "nuvei": response}
 
 
@@ -1876,6 +1925,7 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
             return {"status": "ok", "payment_id": attempt.membership_payment_id, "already_processed": True}
 
     user = db.query(User).filter(User.id == attempt.user_id).first()
+    previous_outcome = (attempt.status, attempt.status_detail)
     callback_was_already_processed = False
     if user:
         callback_was_already_processed = bool(
@@ -1932,6 +1982,8 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
             schedule_card_retry(attempt.card)
 
     db.commit()
+    if user and not payment and previous_outcome != (attempt.status, attempt.status_detail):
+        notify_nuvei_attempt("Actualización Nuvei: pago no aprobado o pendiente", attempt)
     return {
         "status": "ok",
         "matched_attempt": attempt.id if attempt else None,

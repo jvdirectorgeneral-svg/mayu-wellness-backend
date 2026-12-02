@@ -11,7 +11,7 @@ from dependencies import get_current_user
 import models
 from commissions import safe_send_ambassador_push, sync_ambassador_wallets
 from member_cards import get_or_create_card, safe_update_member_wallets
-from notification_service import safe_send_email, safe_send_push_to_user
+from notification_service import notify_mayu_payment_operations, safe_send_email, safe_send_push_to_user
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
@@ -1001,6 +1001,20 @@ def update_order_status(
     db.commit()
     db.refresh(order)
     notifications = notify_membership_order_update(db, order, payload.status)
+    if payload.status == "shipped":
+        payment = db.query(models.MembershipPayment).filter_by(order_id=order.id).order_by(
+            models.MembershipPayment.id.desc()
+        ).first()
+        attempt = db.query(models.NuveiRecurringAttempt).filter_by(
+            membership_payment_id=payment.id
+        ).order_by(models.NuveiRecurringAttempt.id.desc()).first() if payment else None
+        notifications["operations_email"] = notify_mayu_payment_operations(
+            "Pedido despachado por Logística",
+            transaction_id=attempt.transaction_id if attempt else None,
+            authorization_code=attempt.authorization_code if attempt else None,
+            payment_id=payment.id if payment else None,
+            order_code=order.order_code, tracking_number=order.tracking_number, status="shipped",
+        )
 
     return {
         "message": "Estado de orden actualizado correctamente",
