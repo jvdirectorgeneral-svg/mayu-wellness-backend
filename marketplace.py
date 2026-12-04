@@ -1,6 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
+from pydantic import StrictInt
+from inventory_quantities import InventoryUnit, Presentation, required_by_pool
 from typing import Optional, List
 from datetime import datetime
 import os
@@ -185,14 +187,117 @@ def category_to_dict(category: models.MarketplaceCategory):
     }
 
 
-def product_to_dict(product: models.MarketplaceProduct):
+def inventory_stock(product):
+    variant = product.stock_presentation
+    if variant is None:
+        # Imported essential-oil stock is not a confirmed physical count.
+        return 0 if product.category_id == 1 else product.stock
+    return variant.pool.balance // variant.amount if variant.pool.balance is not None else 0
+
+
+def check_inventory(db, lines, *, consume=False):
+    """Validate the whole basket (including repeated IDs and mixed sizes)."""
+    from collections import Counter
+
+    pool_lines = []
+    units = Counter()
+    for product, quantity in lines:
+        variant = product.stock_presentation
+        if variant is None:
+            units[product.id] += quantity
+        else:
+            pool_lines.append((Presentation(variant.pool_id, InventoryUnit(variant.pool.unit), variant.amount), quantity))
+    totals = required_by_pool(pool_lines)
+    for pool_id, amount in sorted(totals.items()):
+        q = db.query(models.MarketplaceStockPool).filter_by(id=pool_id)
+        pool = (q.with_for_update() if consume else q).populate_existing().one()
+        if pool.balance is None or pool.balance < amount:
+            raise HTTPException(status_code=400, detail=f"Stock insuficiente: {pool.name}")
+        if consume:
+            pool.balance -= amount
+    for product_id, quantity in sorted(units.items()):
+        q = db.query(models.MarketplaceProduct).filter_by(id=product_id)
+        product = (q.with_for_update() if consume else q).populate_existing().one()
+        if inventory_stock(product) < quantity:
+            raise HTTPException(status_code=400, detail=f"Stock insuficiente: {product.name}")
+        if consume:
+            product.stock -= quantity
+
+
+class StockVariantInput(BaseModel):
+    product_id: StrictInt
+    amount: StrictInt
+
+
+class StockPoolInput(BaseModel):
+    name: str
+    unit: InventoryUnit
+    presentations: List[StockVariantInput]
+
+
+class StockBalanceInput(BaseModel):
+    balance: StrictInt
+
+
+@router.post("/inventory/pools")
+def configure_stock_pool(payload: StockPoolInput, db: Session = Depends(get_db),
+                         current_user: models.User = Depends(get_current_user)):
+    require_pharmacy_admin(current_user)
+    name = payload.name.strip()
+    ids = {v.product_id for v in payload.presentations}
+    if not name or not ids or len(ids) != len(payload.presentations):
+        raise HTTPException(status_code=400, detail="Nombre o presentaciones inválidos")
+    if any(v.amount < 1 or (payload.unit == InventoryUnit.UNIT and v.amount != 1)
+           for v in payload.presentations):
+        raise HTTPException(status_code=400, detail="Contenido por presentación inválido")
+    products = db.query(models.MarketplaceProduct).filter(
+        models.MarketplaceProduct.id.in_(ids)
+    ).order_by(models.MarketplaceProduct.id).with_for_update().all()
+    if len(products) != len(ids) or any(p.stock_presentation for p in products):
+        raise HTTPException(status_code=409, detail="Presentación inexistente o ya vinculada")
+    if any(p.category_id == 1 for p in products) and (
+        payload.unit != InventoryUnit.ML or any(p.category_id != 1 for p in products)
+    ):
+        raise HTTPException(status_code=400, detail="Los aceites esenciales requieren un saldo en ml")
+    if db.query(models.MarketplaceStockPool).filter_by(name=name).first():
+        raise HTTPException(status_code=409, detail="Ya existe un saldo con ese nombre")
+    pool = models.MarketplaceStockPool(name=name, unit=payload.unit.value, balance=None)
+    db.add(pool)
+    db.flush()
+    db.add_all([models.MarketplaceStockPresentation(product_id=v.product_id, pool_id=pool.id,
+                                                     amount=v.amount) for v in payload.presentations])
+    db.commit()
+    return {"id": pool.id}
+
+
+@router.put("/inventory/pools/{pool_id}/balance")
+def set_stock_balance(pool_id: int, payload: StockBalanceInput, db: Session = Depends(get_db),
+                      current_user: models.User = Depends(get_current_user)):
+    require_pharmacy_admin_or_logistics(current_user)
+    if payload.balance < 0:
+        raise HTTPException(status_code=400, detail="El saldo no puede ser negativo")
+    pool = db.query(models.MarketplaceStockPool).filter_by(id=pool_id).with_for_update().first()
+    if pool is None:
+        raise HTTPException(status_code=404, detail="Saldo de inventario no encontrado")
+    pool.balance = payload.balance
+    db.commit()
+    return {"id": pool.id, "balance": pool.balance, "unit": pool.unit}
+
+
+def product_to_dict(product: models.MarketplaceProduct, *, admin=False):
     return {
         "id": product.id,
         "name": product.name,
         "category_id": product.category_id,
         "category_name": product.category_rel.name if product.category_rel else None,
         "price": product.price,
-        "stock": product.stock,
+        "stock": inventory_stock(product),
+        **({"inventory": {"id": product.stock_presentation.pool_id,
+                          "name": product.stock_presentation.pool.name,
+                          "unit": product.stock_presentation.pool.unit,
+                          "balance": product.stock_presentation.pool.balance,
+                          "amount": product.stock_presentation.amount}}
+           if admin and product.stock_presentation else {}),
         "image_url": product.image_url,
         "video_url": getattr(product, "video_url", None),
         "short_description": product.short_description,
@@ -958,7 +1063,7 @@ def get_admin_products(
         .all()
     )
 
-    return {"items": [product_to_dict(p) for p in products]}
+    return {"items": [product_to_dict(p, admin=True) for p in products]}
 
 
 @router.post("/products")
@@ -1127,9 +1232,6 @@ def create_marketplace_order(
         if not product:
             raise HTTPException(status_code=404, detail=f"Producto {item.product_id} no encontrado")
 
-        if product.stock < item.quantity:
-            raise HTTPException(status_code=400, detail=f"Stock insuficiente para {product.name}")
-
         line_total = float(product.price) * int(item.quantity)
         subtotal += line_total
 
@@ -1141,6 +1243,7 @@ def create_marketplace_order(
             }
         )
 
+    check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
     discount_info = validate_member_discount_code(db, payload.discount_code)
     doctor_info = validate_doctor_prescriber_identifier(
         db,
@@ -1218,7 +1321,6 @@ def create_marketplace_order(
             total_snapshot=round(line_total, 2),
         )
 
-        product.stock = product.stock - quantity
         db.add(order_item)
 
     db.flush()

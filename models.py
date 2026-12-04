@@ -1229,6 +1229,24 @@ class MarketplaceCategory(Base):
     )
 
 
+class MarketplaceStockPool(Base):
+    __tablename__ = "marketplace_stock_pools"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False, unique=True)
+    unit = Column(String, nullable=False)
+    balance = Column(Integer, nullable=True)
+
+
+class MarketplaceStockPresentation(Base):
+    __tablename__ = "marketplace_stock_presentations"
+
+    product_id = Column(Integer, ForeignKey("marketplace_products.id"), primary_key=True)
+    pool_id = Column(Integer, ForeignKey("marketplace_stock_pools.id"), nullable=False, index=True)
+    amount = Column(Integer, nullable=False)
+    pool = relationship("MarketplaceStockPool")
+
+
 class MarketplaceProduct(Base):
     __tablename__ = "marketplace_products"
 
@@ -1243,6 +1261,7 @@ class MarketplaceProduct(Base):
 
     price = Column(Float, nullable=False)
     stock = Column(Integer, default=0, nullable=False)
+    stock_presentation = relationship("MarketplaceStockPresentation", uselist=False)
 
     image_url = Column(Text, nullable=True)
     video_url = Column(Text, nullable=True)

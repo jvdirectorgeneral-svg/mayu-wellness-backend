@@ -27,6 +27,7 @@ from notification_service import (
     safe_send_push_to_roles,
 )
 from marketplace import (
+    check_inventory,
     build_marketplace_whatsapp_message,
     credit_marketplace_doctor_if_paid,
     sync_marketplace_doctor_wallet_after_commit,
@@ -314,9 +315,11 @@ def safe_json_loads(value):
 def get_original_payment_payload(payment: models.MembershipPayment):
     payload = safe_json_loads(payment.raw_payload)
 
-    if "previous_payload" in payload:
+    while "previous_payload" in payload:
         previous = safe_json_loads(payload.get("previous_payload"))
-        return previous or payload
+        if not isinstance(previous, dict) or not previous:
+            break
+        payload = previous
 
     return payload
 
@@ -450,9 +453,6 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
         if not product:
             raise HTTPException(status_code=404, detail=f"Producto {product_id} no encontrado")
 
-        if product.stock < quantity:
-            raise HTTPException(status_code=400, detail=f"Stock insuficiente para {product.name}")
-
         unit_price = float(product.price or 0)
         line_total = round(unit_price * quantity, 2)
         subtotal += line_total
@@ -532,6 +532,8 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
     db.add(order)
     db.flush()
 
+    if not (payment.provider == "payphone" and marketplace.get("inventory_reserved") is True):
+        check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
     created_items = []
 
     for item_data in order_items_data:
@@ -549,7 +551,6 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
             total_snapshot=line_total,
         )
 
-        product.stock = product.stock - quantity
         db.add(order_item)
 
         created_items.append({

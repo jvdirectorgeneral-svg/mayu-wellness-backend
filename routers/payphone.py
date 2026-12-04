@@ -23,6 +23,7 @@ from marketplace_paypal import (
 )
 from pharmacy_loyalty import sync_marketplace_loyalty_wallet_after_commit
 from marketplace import (
+    check_inventory,
     sync_marketplace_doctor_wallet_after_commit,
     validate_doctor_prescriber_identifier,
     validate_member_discount_code,
@@ -356,6 +357,7 @@ def create_payphone_link(
     client_transaction_id: str,
     buyer_email: Optional[str] = None,
     buyer_name: Optional[str] = None,
+    expire_hours: int = 0,
 ):
     if not PAYPHONE_STORE_ID:
         raise HTTPException(
@@ -379,7 +381,7 @@ def create_payphone_link(
         "storeId": str(PAYPHONE_STORE_ID),
         "additionalData": description,
         "oneTime": True,
-        "expireIn": 0,
+        "expireIn": expire_hours,
         "isAmountEditable": False,
     }
 
@@ -744,6 +746,7 @@ def build_marketplace_payphone_payment(
 
     subtotal = 0.0
     items_data = []
+    inventory_lines = []
 
     for item in payload.items:
         if item.quantity <= 0:
@@ -783,8 +786,7 @@ def build_marketplace_payphone_payment(
         if not product:
             raise HTTPException(status_code=404, detail=f"Producto {item.product_id} no encontrado")
 
-        if product.stock < item.quantity:
-            raise HTTPException(status_code=400, detail=f"Stock insuficiente para {product.name}")
+        inventory_lines.append((product, item.quantity))
 
         unit_price = float(product.price or 0)
         line_total = round(unit_price * item.quantity, 2)
@@ -798,6 +800,7 @@ def build_marketplace_payphone_payment(
             "total": line_total,
         })
 
+    check_inventory(db, inventory_lines)
     subtotal = round(subtotal, 2)
     discount_code = (
         payload.discount_code.strip()
@@ -833,13 +836,22 @@ def build_marketplace_payphone_payment(
         else f"Mayu Marketplace Farmacia - {len(items_data)} productos"
     )
 
+    # Keep the stock locks until the link and its reservation are saved.
+    # A failed link request leaves the uncommitted stock debit rolled back.
+    reserved = clean_item_type == "pharmacy"
+    if reserved:
+        check_inventory(db, inventory_lines, consume=True)
     payphone_data = create_payphone_link(
         amount=total,
         description=description,
         client_transaction_id=client_transaction_id,
         buyer_email=buyer_email,
         buyer_name=buyer_name,
+        expire_hours=1 if reserved else 0,
     )
+    if reserved and not payphone_data.get("link"):
+        db.rollback()
+        raise HTTPException(status_code=502, detail="PayPhone no devolvió un enlace de pago")
 
     payment = models.MembershipPayment(
         user_id=user.id,
@@ -855,6 +867,7 @@ def build_marketplace_payphone_payment(
             "payphone": payphone_data,
             "marketplace": {
                 "item_type": clean_item_type,
+                "inventory_reserved": reserved,
                 "items": [
                     {
                         "product_id": item.get("product_id") or item.get("resource_id"),
@@ -993,6 +1006,11 @@ def confirm_marketplace_payphone_payment(
                 "en PayPhone y espera la confirmación automática."
             ),
         )
+
+    # Serialize duplicate notifications and manual confirmations for one payment.
+    payment = db.query(models.MembershipPayment).filter_by(
+        id=payment.id
+    ).with_for_update().populate_existing().one()
 
     payphone_payload = {
         "id": payload.id,
@@ -1290,15 +1308,22 @@ def delete_pharmacy_marketplace_test_orders(
             .delete(synchronize_session=False)
         )
 
-    deleted_payphone_requests = (
+    pending_payphone_requests = (
         db.query(models.MembershipPayment)
         .filter(
             models.MembershipPayment.provider == "payphone",
             models.MembershipPayment.payment_type == "marketplace_pharmacy",
             models.MembershipPayment.status.in_(["created", "pending"]),
         )
-        .delete(synchronize_session=False)
+        .with_for_update()
+        .all()
     )
+    deleted_payphone_requests = 0
+    for request in pending_payphone_requests:
+        if get_original_payment_payload(request).get("marketplace", {}).get("inventory_reserved") is True:
+            continue
+        db.delete(request)
+        deleted_payphone_requests += 1
     db.commit()
     return {
         "message": "Bandejas de Administrador y Logística Farmacia limpiadas.",
