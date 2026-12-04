@@ -187,11 +187,21 @@ def category_to_dict(category: models.MarketplaceCategory):
     }
 
 
+def is_essential_oil(product):
+    category = product.category_rel
+    return product.category_id == 1 or (
+        category is not None and category.name.strip().casefold() in {
+            "aceites esenciales de grado terapeutico",
+            "aceites esenciales de grado terapéutico",
+        }
+    )
+
+
 def inventory_stock(product):
     variant = product.stock_presentation
     if variant is None:
         # Imported essential-oil stock is not a confirmed physical count.
-        return 0 if product.category_id == 1 else product.stock
+        return 0 if is_essential_oil(product) else product.stock
     return variant.pool.balance // variant.amount if variant.pool.balance is not None else 0
 
 
@@ -255,8 +265,8 @@ def configure_stock_pool(payload: StockPoolInput, db: Session = Depends(get_db),
     ).order_by(models.MarketplaceProduct.id).with_for_update().all()
     if len(products) != len(ids) or any(p.stock_presentation for p in products):
         raise HTTPException(status_code=409, detail="Presentación inexistente o ya vinculada")
-    if any(p.category_id == 1 for p in products) and (
-        payload.unit != InventoryUnit.ML or any(p.category_id != 1 for p in products)
+    if any(is_essential_oil(p) for p in products) and (
+        payload.unit != InventoryUnit.ML or any(not is_essential_oil(p) for p in products)
     ):
         raise HTTPException(status_code=400, detail="Los aceites esenciales requieren un saldo en ml")
     if db.query(models.MarketplaceStockPool).filter_by(name=name).first():
