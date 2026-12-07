@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, EmailStr
 from typing import Optional
@@ -12,6 +12,8 @@ from marketing_contacts import upsert_marketing_contact
 import os
 import secrets
 import string
+from threading import Lock
+from time import monotonic
 import resend
 
 router = APIRouter()
@@ -77,6 +79,40 @@ class LoginRequest(BaseModel):
     email: EmailStr
     password: str
     team_access_code: Optional[str] = None
+
+
+class TeamAccessRequest(BaseModel):
+    code: str
+
+
+_team_access_attempts = {}
+_team_access_lock = Lock()
+
+
+def require_team_code(code):
+    expected = os.environ.get("MAYU_TEAM_ACCESS_CODE", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="Acceso Mayu Team no configurado")
+    if not secrets.compare_digest(
+        (code or "").strip().encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(status_code=403, detail="Código Mayu Team inválido")
+
+
+@router.post("/mayu-team/verify-access", status_code=204, response_class=Response)
+def verify_team_access(payload: TeamAccessRequest, request: Request):
+    address = request.client.host if request.client else "unknown"
+    now = monotonic()
+    with _team_access_lock:
+        for key, (expiry, _) in list(_team_access_attempts.items()):
+            if expiry <= now:
+                del _team_access_attempts[key]
+        expiry, attempts = _team_access_attempts.get(address, (now + 60, 0))
+        if attempts >= 5 or len(_team_access_attempts) >= 4096:
+            raise HTTPException(status_code=429, detail="Demasiados intentos")
+        _team_access_attempts[address] = (expiry, attempts + 1)
+    require_team_code(payload.code)
+    return Response(status_code=204)
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -446,14 +482,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 
     role = str(getattr(db_user, "role", "") or "").strip().lower()
     if role in STAFF_ROLES or role == "superadmin" or payload.team_access_code is not None:
-        expected = os.environ.get("MAYU_TEAM_ACCESS_CODE", "").strip()
-        if not expected:
-            raise HTTPException(status_code=503, detail="Acceso Mayu Team no configurado")
-        if not secrets.compare_digest(
-            (payload.team_access_code or "").strip().encode("utf-8"),
-            expected.encode("utf-8"),
-        ):
-            raise HTTPException(status_code=403, detail="Código Mayu Team inválido")
+        require_team_code(payload.team_access_code)
 
     token = create_access_token({
         "sub": str(db_user.id),
