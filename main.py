@@ -198,6 +198,7 @@ app.add_middleware(
         "https://www.mayuclub.com",
         "https://mayuwellnesclub.com",
         "https://www.mayuwellnesclub.com",
+        "https://mayuecuador.com",
     ],
     allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
