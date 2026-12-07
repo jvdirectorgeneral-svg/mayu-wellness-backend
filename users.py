@@ -445,9 +445,11 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="Contraseña incorrecta")
 
     role = str(getattr(db_user, "role", "") or "").strip().lower()
-    if role in STAFF_ROLES or role == "superadmin":
+    if role in STAFF_ROLES or role == "superadmin" or payload.team_access_code is not None:
         expected = os.environ.get("MAYU_TEAM_ACCESS_CODE", "").strip()
-        if expected and not secrets.compare_digest(
+        if not expected:
+            raise HTTPException(status_code=503, detail="Acceso Mayu Team no configurado")
+        if not secrets.compare_digest(
             (payload.team_access_code or "").strip().encode("utf-8"),
             expected.encode("utf-8"),
         ):
