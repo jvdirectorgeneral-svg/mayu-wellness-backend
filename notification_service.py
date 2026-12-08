@@ -140,7 +140,21 @@ def notify_customer_order(
     email = order.customer_email or order.billing_email
     detail = ""
     doctor_notice = ""
+    closing = "<p>Gracias por confiar en Mayu Wellness Club.</p>"
+    header_title = "Farmacia Mayu"
     if include_summary:
+        header_title = "Marketplace Mayu"
+        closing = """
+        <p>Gracias por confiar en Marketplace Mayu.</p>
+        <p>En un plazo de 24 horas laborables, le enviaremos por correo electrónico el número de guía de su pedido.</p>
+        <p>Si necesita información adicional sobre su pedido, contáctenos por WhatsApp.</p>
+        <p style="margin:18px 0 0">
+          <a href="https://wa.me/593960245139"
+            style="display:inline-block;padding:12px 18px;background:#006054;border-radius:8px;color:#ffffff;font-weight:bold;text-decoration:none">
+            Contactar por WhatsApp
+          </a>
+        </p>
+        """
         if getattr(order, "doctor_prescriber_identifier", None):
             doctor_notice = f"""
             <div style="margin:16px 0;padding:14px 16px;border-radius:14px;background:#f4f4f1;border:1px solid #d8e6e2">
@@ -173,14 +187,14 @@ def notify_customer_order(
         subject,
         f"""
         <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;padding:24px;color:#1d2525">
-          {mayu_email_header("Farmacia Mayu")}
+          {mayu_email_header(header_title)}
           <div style="padding:24px;border:1px solid #d8e6e2;border-top:0;border-radius:0 0 18px 18px">
           <p>Hola {html.escape(order.customer_name or "cliente Mayu")},</p>
           <p>{html.escape(message)}</p>
           <p><strong>Pedido: {html.escape(order.order_code)}</strong></p>
           {detail}
           {tracking}
-          <p>Gracias por confiar en Mayu Wellness Club.</p>
+          {closing}
           </div>
         </div>
         """,
