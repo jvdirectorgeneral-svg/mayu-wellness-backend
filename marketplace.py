@@ -1653,7 +1653,7 @@ def update_order_by_pharmacy_logistics(
             sent = notify_customer_order(
                 db,
                 order,
-                "Guía de envío de Marketplace Mayu",
+                "Mayu, pedido enviado",
                 f"Tu pedido {order.order_code} fue enviado. Revisa la información de seguimiento.",
                 include_shipping=True,
             )

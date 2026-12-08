@@ -208,6 +208,7 @@ def notify_customer_order(
         closing = f"""
         <p>Una vez generada la guía, la entrega toma entre 24 y 48 horas laborables, según la dirección de entrega.</p>
         {marketplace_whatsapp_contact()}
+        <p>Gracias por confiar en Mayu.</p>
         """
 
     body = f"""
