@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from pydantic import StrictInt
 from inventory_quantities import InventoryUnit, Presentation, required_by_pool
-from typing import Optional, List
+from typing import Literal, Optional, List
 from datetime import datetime
 from urllib.parse import urlsplit
 import os
@@ -303,6 +303,7 @@ def product_to_dict(product: models.MarketplaceProduct, *, admin=False):
         "category_name": product.category_rel.name if product.category_rel else None,
         "price": product.price,
         "stock": inventory_stock(product),
+        **({"requires_inventory_setup": is_essential_oil(product) and product.stock_presentation is None} if admin else {}),
         **({"inventory": {"id": product.stock_presentation.pool_id,
                           "name": product.stock_presentation.pool.name,
                           "unit": product.stock_presentation.pool.unit,
@@ -324,6 +325,58 @@ def product_to_dict(product: models.MarketplaceProduct, *, admin=False):
         "created_at": product.created_at,
         "updated_at": product.updated_at,
     }
+
+
+class BulkStockChange(BaseModel):
+    kind: Literal["pool", "product"]
+    id: StrictInt
+    expected: Optional[StrictInt]
+    balance: StrictInt
+
+
+class BulkStockInput(BaseModel):
+    changes: List[BulkStockChange]
+
+
+@router.put("/inventory/bulk-balances")
+def set_bulk_stock_balances(
+    payload: BulkStockInput,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    require_pharmacy_admin(current_user)
+    changes = {(item.kind, item.id): item for item in payload.changes}
+    if not changes or len(changes) != len(payload.changes) or len(changes) > 5000:
+        raise HTTPException(status_code=422, detail="La lista de saldos es inválida o contiene duplicados.")
+    if any(change.id <= 0 or not 0 <= change.balance <= 2147483647 for change in changes.values()):
+        raise HTTPException(status_code=422, detail="Cada saldo debe ser un entero válido no negativo.")
+
+    pool_ids = [key for kind, key in changes if kind == "pool"]
+    product_ids = [key for kind, key in changes if kind == "product"]
+    pools = db.query(models.MarketplaceStockPool).filter(
+        models.MarketplaceStockPool.id.in_(pool_ids)
+    ).order_by(models.MarketplaceStockPool.id).with_for_update().all()
+    products = db.query(models.MarketplaceProduct).filter(
+        models.MarketplaceProduct.id.in_(product_ids)
+    ).order_by(models.MarketplaceProduct.id).with_for_update().all()
+    if len(pools) != len(pool_ids) or len(products) != len(product_ids):
+        raise HTTPException(status_code=409, detail="Cambió el catálogo. Recarga el inventario antes de guardar.")
+
+    for pool in pools:
+        if pool.balance != changes["pool", pool.id].expected:
+            raise HTTPException(status_code=409, detail=f"Cambió el saldo de {pool.name}. Recarga el inventario.")
+    for product in products:
+        if product.stock_presentation or is_essential_oil(product):
+            raise HTTPException(status_code=409, detail=f"Revisa el saldo compartido de {product.name}.")
+        if product.stock != changes["product", product.id].expected:
+            raise HTTPException(status_code=409, detail=f"Cambió el saldo de {product.name}. Recarga el inventario.")
+
+    for pool in pools:
+        pool.balance = changes["pool", pool.id].balance
+    for product in products:
+        product.stock = changes["product", product.id].balance
+    db.commit()
+    return {"updated": len(changes)}
 
 
 TRACKING_EMAIL_SENT = "tracking_email_sent"
