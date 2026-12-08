@@ -295,7 +295,7 @@ def set_stock_balance(pool_id: int, payload: StockBalanceInput, db: Session = De
     return {"id": pool.id, "balance": pool.balance, "unit": pool.unit}
 
 
-def product_to_dict(product: models.MarketplaceProduct, *, admin=False):
+def product_to_dict(product: models.MarketplaceProduct, *, admin=False, include_suggested_dose=True):
     return {
         "id": product.id,
         "name": product.name,
@@ -316,7 +316,7 @@ def product_to_dict(product: models.MarketplaceProduct, *, admin=False):
         "description": product.description,
         "benefits": product.benefits,
         "ingredients": product.ingredients,
-        "suggested_dose": product.suggested_dose,
+        **({"suggested_dose": product.suggested_dose} if include_suggested_dose else {}),
         "usage_instructions": product.usage_instructions,
         "warnings": product.warnings,
         "presentation": product.presentation,
@@ -1126,7 +1126,7 @@ def get_public_products(
 
     products = query.order_by(models.MarketplaceProduct.id.desc()).all()
 
-    return {"items": [product_to_dict(p) for p in products]}
+    return {"items": [product_to_dict(p, include_suggested_dose=False) for p in products]}
 
 
 @router.get("/admin/products")
