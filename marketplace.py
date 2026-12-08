@@ -5,6 +5,7 @@ from pydantic import StrictInt
 from inventory_quantities import InventoryUnit, Presentation, required_by_pool
 from typing import Optional, List
 from datetime import datetime
+from urllib.parse import urlsplit
 import os
 import html
 import cloudinary
@@ -325,6 +326,19 @@ def product_to_dict(product: models.MarketplaceProduct, *, admin=False):
     }
 
 
+TRACKING_EMAIL_SENT = "tracking_email_sent"
+
+
+def tracking_email_sent(order: models.MarketplaceOrder) -> bool:
+    return any(
+        event.status == TRACKING_EMAIL_SENT
+        and event.carrier == order.carrier
+        and event.tracking_number == order.tracking_number
+        and event.tracking_url == order.tracking_url
+        for event in order.tracking_history
+    )
+
+
 def order_to_dict(order: models.MarketplaceOrder):
     payment_method = (order.payment_method or "").strip().lower()
     doctor_percent = 22.0 if payment_method in {
@@ -448,6 +462,7 @@ def order_to_dict(order: models.MarketplaceOrder):
             }
             for item in order.items
         ],
+        "tracking_email_sent": tracking_email_sent(order),
         "tracking_history": [
             {
                 "id": event.id,
@@ -460,6 +475,7 @@ def order_to_dict(order: models.MarketplaceOrder):
                 "created_at": event.created_at,
             }
             for event in order.tracking_history
+            if event.status != TRACKING_EMAIL_SENT
         ],
     }
 
@@ -1538,6 +1554,7 @@ def update_order_by_pharmacy_logistics(
     order = (
         db.query(models.MarketplaceOrder)
         .filter(models.MarketplaceOrder.id == order_id)
+        .with_for_update()
         .first()
     )
 
@@ -1550,6 +1567,24 @@ def update_order_by_pharmacy_logistics(
             detail="La orden todavía no ha sido aprobada por Farmacia",
         )
 
+    if payload.status == "shipped":
+        carrier = (payload.carrier if payload.carrier is not None else order.carrier or "").strip()
+        number = (payload.tracking_number if payload.tracking_number is not None else order.tracking_number or "").strip()
+        url = (payload.tracking_url if payload.tracking_url is not None else order.tracking_url or "").strip()
+        try:
+            parsed_url = urlsplit(url)
+            valid_url = parsed_url.scheme in {"http", "https"} and bool(parsed_url.hostname)
+        except ValueError:
+            valid_url = False
+        if not carrier or not number or not valid_url:
+            raise HTTPException(
+                status_code=422,
+                detail="Ingrese la transportadora, el número de guía y un enlace de seguimiento válido.",
+            )
+        payload.carrier = carrier
+        payload.tracking_number = number
+        payload.tracking_url = url
+
     status_changed = False
     if payload.status is not None:
         previous_status = order.status
@@ -1559,7 +1594,7 @@ def update_order_by_pharmacy_logistics(
         if payload.status == "prepared":
             order.prepared_at = datetime.utcnow()
 
-        if payload.status == "shipped":
+        if payload.status == "shipped" and status_changed:
             order.shipped_at = datetime.utcnow()
 
         if payload.status == "delivered":
@@ -1594,10 +1629,6 @@ def update_order_by_pharmacy_logistics(
             "Pedido preparado",
             f"Tu pedido {order.order_code} está preparado.",
         ),
-        "shipped": (
-            "Pedido enviado",
-            f"Tu pedido {order.order_code} fue enviado. Revisa la información de seguimiento.",
-        ),
         "delivered": (
             "Pedido entregado",
             f"Tu pedido {order.order_code} fue entregado.",
@@ -1606,6 +1637,27 @@ def update_order_by_pharmacy_logistics(
     if status_changed and payload.status in status_notifications:
         subject, message = status_notifications[payload.status]
         notify_customer_order(db, order, subject, message)
+
+    if payload.status == "shipped":
+        order = (
+            db.query(models.MarketplaceOrder)
+            .filter(models.MarketplaceOrder.id == order_id)
+            .with_for_update()
+            .populate_existing()
+            .one()
+        )
+        if order.status == "shipped" and not tracking_email_sent(order):
+            sent = notify_customer_order(
+                db,
+                order,
+                "Guía de envío de Marketplace Mayu",
+                f"Tu pedido {order.order_code} fue enviado. Revisa la información de seguimiento.",
+                include_shipping=True,
+            )
+            if sent:
+                add_tracking_history(db, order, TRACKING_EMAIL_SENT, created_by=current_user.id)
+        db.commit()
+        db.refresh(order)
 
     return {
         "message": "Orden actualizada por logística",

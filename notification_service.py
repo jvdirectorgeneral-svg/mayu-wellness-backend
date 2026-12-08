@@ -1,5 +1,6 @@
 import html
 import os
+from hashlib import sha256
 from typing import Iterable, Optional
 
 import resend
@@ -48,7 +49,13 @@ def mayu_email_header(title: str) -> str:
     """
 
 
-def safe_send_email(to_email: Optional[str], subject: str, html_body: str) -> bool:
+def safe_send_email(
+    to_email: Optional[str],
+    subject: str,
+    html_body: str,
+    *,
+    idempotency_key: Optional[str] = None,
+) -> bool:
     if not to_email:
         return False
 
@@ -64,7 +71,8 @@ def safe_send_email(to_email: Optional[str], subject: str, html_body: str) -> bo
                 "to": [to_email],
                 "subject": subject,
                 "html": html_body,
-            }
+            },
+            options={"idempotency_key": idempotency_key} if idempotency_key else None,
         )
         return True
     except Exception as exc:
@@ -130,13 +138,27 @@ def _order_items_html(order: models.MarketplaceOrder) -> str:
     return "".join(rows)
 
 
+def marketplace_whatsapp_contact() -> str:
+    return """
+    <p>Si necesita más información sobre su pedido, contáctenos por WhatsApp.</p>
+    <p style="margin:18px 0 0">
+      <a href="https://wa.me/593960245139"
+        style="display:inline-block;padding:12px 18px;background:#006054;border-radius:8px;color:#ffffff;font-weight:bold;text-decoration:none">
+        Contactar por WhatsApp
+      </a>
+    </p>
+    """
+
+
 def notify_customer_order(
     db: Session,
     order: models.MarketplaceOrder,
     subject: str,
     message: str,
     include_summary: bool = False,
-) -> None:
+    *,
+    include_shipping: bool = False,
+) -> bool:
     email = order.customer_email or order.billing_email
     detail = ""
     doctor_notice = ""
@@ -144,16 +166,10 @@ def notify_customer_order(
     header_title = "Farmacia Mayu"
     if include_summary:
         header_title = "Marketplace Mayu"
-        closing = """
+        closing = f"""
         <p>Gracias por confiar en Marketplace Mayu.</p>
         <p>En un plazo de 24 horas laborables, le enviaremos por correo electrónico el número de guía de su pedido.</p>
-        <p>Si necesita información adicional sobre su pedido, contáctenos por WhatsApp.</p>
-        <p style="margin:18px 0 0">
-          <a href="https://wa.me/593960245139"
-            style="display:inline-block;padding:12px 18px;background:#006054;border-radius:8px;color:#ffffff;font-weight:bold;text-decoration:none">
-            Contactar por WhatsApp
-          </a>
-        </p>
+        {marketplace_whatsapp_contact()}
         """
         if getattr(order, "doctor_prescriber_identifier", None):
             doctor_notice = f"""
@@ -182,24 +198,34 @@ def notify_customer_order(
         <p><a href="{html.escape(order.tracking_url or "#")}">Ver seguimiento</a></p>
         """
 
-    safe_send_email(
-        email,
-        subject,
-        f"""
-        <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;padding:24px;color:#1d2525">
-          {mayu_email_header(header_title)}
-          <div style="padding:24px;border:1px solid #d8e6e2;border-top:0;border-radius:0 0 18px 18px">
-          <p>Hola {html.escape(order.customer_name or "cliente Mayu")},</p>
-          <p>{html.escape(message)}</p>
-          <p><strong>Pedido: {html.escape(order.order_code)}</strong></p>
-          {detail}
-          {tracking}
-          {closing}
-          </div>
-        </div>
-        """,
-    )
-    safe_send_push_to_user(db, order.user_id, subject, message)
+    if include_shipping:
+        header_title = "Marketplace Mayu"
+        closing = f"""
+        <p>Una vez generada la guía, la entrega toma entre 24 y 48 horas laborables, según la dirección de entrega.</p>
+        {marketplace_whatsapp_contact()}
+        """
+
+    body = f"""
+    <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;padding:24px;color:#1d2525">
+      {mayu_email_header(header_title)}
+      <div style="padding:24px;border:1px solid #d8e6e2;border-top:0;border-radius:0 0 18px 18px">
+      <p>Hola {html.escape(order.customer_name or "cliente Mayu")},</p>
+      <p>{html.escape(message)}</p>
+      <p><strong>Pedido: {html.escape(order.order_code)}</strong></p>
+      {detail}
+      {tracking}
+      {closing}
+      </div>
+    </div>
+    """
+    idempotency_key = None
+    if include_shipping:
+        digest = sha256(f"{email}\n{body}".encode()).hexdigest()
+        idempotency_key = f"marketplace-tracking/{order.id}/{digest}"
+    sent = safe_send_email(email, subject, body, idempotency_key=idempotency_key)
+    if not include_shipping or sent:
+        safe_send_push_to_user(db, order.user_id, subject, message)
+    return sent
 
 
 def add_tracking_history(
