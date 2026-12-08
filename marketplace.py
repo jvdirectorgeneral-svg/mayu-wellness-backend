@@ -1640,6 +1640,7 @@ def update_order_by_pharmacy_logistics(
             db, order, subject, message,
             marketplace_branding=True,
             include_contact=payload.status == "delivered",
+            include_purchase_details=payload.status == "delivered",
         )
 
     if payload.status == "shipped":

@@ -160,6 +160,7 @@ def notify_customer_order(
     include_shipping: bool = False,
     marketplace_branding: bool = False,
     include_contact: bool = False,
+    include_purchase_details: bool = False,
 ) -> bool:
     email = order.customer_email or order.billing_email
     detail = ""
@@ -185,6 +186,7 @@ def notify_customer_order(
               <p style="margin:0"><strong>Pago administrativo:</strong> mensual, cada día 21.</p>
             </div>
             """
+    if include_summary or include_purchase_details:
         detail = f"""
         <table style="width:100%;border-collapse:collapse">
           <thead><tr><th>Producto</th><th>Cant.</th><th>Precio</th><th>Total</th></tr></thead>
