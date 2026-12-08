@@ -159,6 +159,7 @@ def notify_customer_order(
     *,
     include_shipping: bool = False,
     marketplace_branding: bool = False,
+    include_contact: bool = False,
 ) -> bool:
     email = order.customer_email or order.billing_email
     detail = ""
@@ -210,6 +211,9 @@ def notify_customer_order(
         {marketplace_whatsapp_contact()}
         <p>Gracias por confiar en Mayu.</p>
         """
+
+    if include_contact:
+        closing = marketplace_whatsapp_contact() + closing
 
     body = f"""
     <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;padding:24px;color:#1d2525">

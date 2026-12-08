@@ -1630,7 +1630,7 @@ def update_order_by_pharmacy_logistics(
             f"Tu pedido {order.order_code} está preparado.",
         ),
         "delivered": (
-            "Pedido entregado",
+            "Mayu, pedido entregado",
             f"Tu pedido {order.order_code} fue entregado.",
         ),
     }
@@ -1638,7 +1638,8 @@ def update_order_by_pharmacy_logistics(
         subject, message = status_notifications[payload.status]
         notify_customer_order(
             db, order, subject, message,
-            marketplace_branding=payload.status == "prepared",
+            marketplace_branding=True,
+            include_contact=payload.status == "delivered",
         )
 
     if payload.status == "shipped":
