@@ -158,12 +158,17 @@ def notify_customer_order(
     include_summary: bool = False,
     *,
     include_shipping: bool = False,
+    marketplace_branding: bool = False,
 ) -> bool:
     email = order.customer_email or order.billing_email
     detail = ""
     doctor_notice = ""
-    closing = "<p>Gracias por confiar en Mayu Wellness Club.</p>"
-    header_title = "Farmacia Mayu"
+    closing = (
+        "<p>Gracias por confiar en Mayu.</p>"
+        if marketplace_branding
+        else "<p>Gracias por confiar en Mayu Wellness Club.</p>"
+    )
+    header_title = "Marketplace Mayu" if marketplace_branding else "Farmacia Mayu"
     if include_summary:
         header_title = "Marketplace Mayu"
         closing = f"""

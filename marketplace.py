@@ -1626,7 +1626,7 @@ def update_order_by_pharmacy_logistics(
 
     status_notifications = {
         "prepared": (
-            "Pedido preparado",
+            "Mayu pedido preparado",
             f"Tu pedido {order.order_code} está preparado.",
         ),
         "delivered": (
@@ -1636,7 +1636,10 @@ def update_order_by_pharmacy_logistics(
     }
     if status_changed and payload.status in status_notifications:
         subject, message = status_notifications[payload.status]
-        notify_customer_order(db, order, subject, message)
+        notify_customer_order(
+            db, order, subject, message,
+            marketplace_branding=payload.status == "prepared",
+        )
 
     if payload.status == "shipped":
         order = (
