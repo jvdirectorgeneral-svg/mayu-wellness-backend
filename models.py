@@ -1306,6 +1306,9 @@ class MarketplaceProduct(Base):
 class MarketplaceOrder(Base):
     __tablename__ = "marketplace_orders"
 
+    # Only a validated session establishes ownership. Guest/legacy associations are not proof.
+    buyer_account_id = Column(Integer, nullable=True, index=True)
+
     id = Column(Integer, primary_key=True, index=True)
 
     order_code = Column(String, unique=True, nullable=False, index=True)

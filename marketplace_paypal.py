@@ -374,15 +374,28 @@ def send_education_access_email(
     })
 
 
-def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Session):
+def pharmacy_order_for_payment(db, payment, *, lock=False):
+    ref = payment.paypal_order_id
+    if not ref:
+        return None
+    query = db.query(models.MarketplaceOrder).filter(
+        models.MarketplaceOrder.payment_method == (payment.provider or "paypal"),
+        models.MarketplaceOrder.raw_payment_payload.contains(json.dumps(ref)))
+    if lock:
+        query = query.with_for_update().populate_existing()
+    for order in query:
+        raw = safe_json_loads(order.raw_payment_payload)
+        if raw.get("paypal_order_id") == ref and raw.get("membership_payment_id", payment.id) == payment.id:
+            return order
+    return None
+
+
+def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Session, *, manual_admin_id=None):
     if payment.payment_type != "marketplace_pharmacy":
         return None
-
-    existing_order = (
-        db.query(models.MarketplaceOrder)
-        .filter(models.MarketplaceOrder.raw_payment_payload.contains(payment.paypal_order_id))
-        .first()
-    )
+    if payment.provider == "payphone" and (not manual_admin_id or payment.admin_verified_by != manual_admin_id):
+        raise HTTPException(409, "El pago requiere confirmación de Administración.")
+    existing_order = pharmacy_order_for_payment(db, payment, lock=True)
 
     if existing_order:
         loyalty_result = credit_marketplace_order_if_paid(
@@ -461,7 +474,7 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
         if not product:
             raise HTTPException(status_code=404, detail=f"Producto {product_id} no encontrado")
 
-        unit_price = float(product.price or 0)
+        unit_price = float(item["unit_price"] if payment.provider == "payphone" and item.get("unit_price") is not None else product.price or 0)
         line_total = round(unit_price * quantity, 2)
         subtotal += line_total
 
@@ -494,6 +507,7 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
     order = models.MarketplaceOrder(
         order_code=generate_marketplace_order_code(),
         user_id=payment.user_id,
+        buyer_account_id=marketplace.get("buyer_account_id"),
         customer_name=buyer_name,
         customer_phone=buyer_phone,
         customer_email=buyer_email,
@@ -542,7 +556,10 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
     db.flush()
 
     if not (payment.provider == "payphone" and marketplace.get("inventory_reserved") is True):
-        check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
+        debits = check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
+        raw = json.loads(order.raw_payment_payload)
+        raw["marketplace"].update(inventory_reserved=True, inventory_debits=debits)
+        order.raw_payment_payload = json.dumps(raw)
     created_items = []
 
     for item_data in order_items_data:
@@ -585,9 +602,10 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
         order,
         "paid",
         "Pago confirmado y pedido recibido por Farmacia Mayu.",
-        payment.user_id,
+        manual_admin_id or payment.user_id,
     )
-    notify_pharmacy_purchase_confirmed(db, order)
+    if not manual_admin_id:
+        notify_pharmacy_purchase_confirmed(db, order)
     safe_send_push_to_roles(
         db,
         {"pharmacy_admin", "admin", "superadmin"},

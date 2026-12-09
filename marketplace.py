@@ -6,7 +6,10 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from pydantic import StrictInt
 from inventory_quantities import InventoryUnit, Presentation, required_by_pool
-from typing import Literal, Optional, List
+from typing import Annotated, Literal, Optional, List
+import json
+import secrets
+from pharmacy_stock_release import restore_pharmacy_reservation
 from datetime import datetime
 from urllib.parse import urlsplit
 import os
@@ -15,7 +18,7 @@ import cloudinary
 import cloudinary.uploader
 
 from database import SessionLocal
-from dependencies import get_current_user
+from dependencies import get_current_user, get_checkout_user
 import models
 from marketing_contacts import upsert_marketing_contact
 from notification_service import (
@@ -125,6 +128,8 @@ class MarketplaceOrderCreate(BaseModel):
 
 
 class MarketplaceOrderAdminUpdate(BaseModel):
+    restock_return: Optional[bool] = None
+    refund_reference: Optional[str] = None
     payment_status: Optional[str] = None
     status: Optional[str] = None
     shipping_notes: Optional[str] = None
@@ -649,7 +654,7 @@ def send_marketplace_order_received_email(order: models.MarketplaceOrder):
 
 def generate_order_code():
     now = datetime.utcnow()
-    return f"MP-MAYU-{now.strftime('%Y%m%d%H%M%S')}"
+    return f"MP-MAYU-{now:%Y%m%d%H%M%S}-{secrets.token_hex(4).upper()}"
 
 
 def _normalize_marketplace_identifier(value: Optional[str]) -> Optional[str]:
@@ -1270,6 +1275,7 @@ def delete_product(
 def create_marketplace_order(
     payload: MarketplaceOrderCreate,
     db: Session = Depends(get_db),
+    buyer: Annotated[Optional[models.User], Depends(get_checkout_user)] = None,
 ):
     if not payload.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío")
@@ -1329,10 +1335,14 @@ def create_marketplace_order(
 
     discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
     validate_pharmacy_billing(total, payload)
-    check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
+    if payload.payment_method != "whatsapp":
+        raise HTTPException(422, "Elige el canal de pago correspondiente.")
+    debits = check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
 
     order = models.MarketplaceOrder(
         order_code=generate_order_code(),
+        buyer_account_id=buyer.id if buyer else None,
+        raw_payment_payload=json.dumps({"marketplace":{"inventory_reserved":True,"inventory_debits":debits}}),
         user_id=user_id,
         customer_name=customer_name,
         customer_phone=customer_phone,
@@ -1365,15 +1375,13 @@ def create_marketplace_order(
     )
 
     db.add(order)
-    db.commit()
-    db.refresh(order)
+    db.flush()
     upsert_marketing_contact(
         db, name=order.customer_name, email=order.customer_email or order.billing_email,
         phone=order.customer_phone or order.billing_phone, source="marketplace",
         user_id=order.user_id, city=order.city, purchase_kind="marketplace",
         purchase_at=order.created_at, increment_purchase=True,
     )
-    db.commit()
 
     for item_data in order_items_data:
         product = item_data["product"]
@@ -1410,6 +1418,7 @@ def create_marketplace_order(
 def get_marketplace_order(
     order_id: int,
     db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
 ):
     order = (
         db.query(models.MarketplaceOrder)
@@ -1417,9 +1426,10 @@ def get_marketplace_order(
         .first()
     )
 
-    if not order:
-        raise HTTPException(status_code=404, detail="Orden no encontrada")
-
+    staff = current_user.role in {"superadmin","admin","pharmacy_admin"}
+    assigned = order and current_user.role in {"pharmacy_logistics","logistics"} and order.admin_verified and order.payment_status == "paid"
+    if not order or not (staff or assigned or order.buyer_account_id == current_user.id):
+        raise HTTPException(404, "Orden no encontrada")
     return order_to_dict(order)
 
 
@@ -1430,7 +1440,7 @@ def get_my_marketplace_orders(
 ):
     orders = (
         db.query(models.MarketplaceOrder)
-        .filter(models.MarketplaceOrder.user_id == current_user.id)
+        .filter(models.MarketplaceOrder.buyer_account_id == current_user.id)
         .order_by(models.MarketplaceOrder.id.desc())
         .all()
     )
@@ -1448,7 +1458,7 @@ def get_my_marketplace_order(
         db.query(models.MarketplaceOrder)
         .filter(
             models.MarketplaceOrder.id == order_id,
-            models.MarketplaceOrder.user_id == current_user.id,
+            models.MarketplaceOrder.buyer_account_id == current_user.id,
         )
         .first()
     )
@@ -1467,13 +1477,56 @@ def get_admin_orders(
     """Lista los pedidos y la nota de envío de Servientrega que se muestra al registrar la guía."""
     require_pharmacy_admin_or_logistics(current_user)
 
-    orders = (
-        db.query(models.MarketplaceOrder)
-        .order_by(models.MarketplaceOrder.id.desc())
-        .all()
-    )
+    query = db.query(models.MarketplaceOrder)
+    if current_user.role in {"pharmacy_logistics", "logistics"}:
+        query = query.filter_by(admin_verified=True, payment_status="paid")
+    orders = query.order_by(models.MarketplaceOrder.id.desc()).all()
 
     return {"items": [order_to_dict(o) for o in orders], "shipping_call_notice": SHIPPING_CALL_NOTICE}
+
+
+def reverse_pharmacy_order(db, order, payload, actor):
+    target = payload.status
+    name = (payload.shipping_notes or "").strip()
+    if not name or len(name) > 500:
+        raise HTTPException(422,"Registra el motivo (hasta 500 caracteres).")
+    terminal = order.status in {"cancelled", "returned", "refunded"}
+    if target == order.status or (target == "refunded" and order.payment_status == "refunded"):
+        return {"message":"Operación ya registrada.", "order":order_to_dict(order)}
+    if target == "refunded":
+        ref = (payload.refund_reference or "").strip()
+        if not terminal or order.payment_status != "refund_pending" or not 1 <= len(ref) <= 150:
+            raise HTTPException(409,"Primero registra la cancelación o devolución y el comprobante de reintegro.")
+        order.payment_status = "refunded"
+        add_tracking_history(db,order,"refunded",f"Reembolso realizado fuera del sistema. Referencia: {ref}. {name}",actor)
+    else:
+        if terminal:
+            raise HTTPException(409,"El pedido ya está cerrado.")
+        dispatched = order.status in {"shipped","delivered"} or order.shipped_at or order.delivered_at
+        if target == "cancelled" and dispatched:
+            raise HTTPException(409,"El pedido fue despachado. Registra la devolución cuando recibas la mercancía.")
+        if target == "returned" and (not dispatched or payload.restock_return is None):
+            raise HTTPException(409,"La devolución requiere despacho previo y decisión sobre la mercancía recibida.")
+        restock = target == "cancelled" or payload.restock_return is True
+        if restock:
+            raw = json.loads(order.raw_payment_payload or "{}")
+            ledger = raw.get("marketplace", {})
+            if not ledger.get("inventory_debits"):
+                # For old orders, never guess a changed shared presentation.
+                ledger = {"inventory_reserved": True, "items": [
+                    {"product_id":line.product_id,"quantity":line.quantity} for line in order.items]}
+            if not restore_pharmacy_reservation(db,ledger):
+                raise HTTPException(409,"No se pudo reconciliar el movimiento original. No se modificó el pedido.")
+        was_paid = order.payment_status == "paid"
+        order.status = target
+        order.payment_status = "refund_pending" if was_paid else "not_confirmed"
+        order.admin_verified = False
+        add_tracking_history(db,order,target,name + (" · Stock repuesto." if restock else " · Sin reposición de mercancía."),actor)
+    db.commit()
+    db.refresh(order)
+    if target == "cancelled":
+        notify_customer_order(db,order,"Pedido cancelado",f"Tu pedido {order.order_code} fue cancelado. Contáctanos si necesitas ayuda.")
+    return {"message":"Gestión registrada por Administración.", "order":order_to_dict(order)}
 
 
 @router.put("/admin/orders/{order_id}/admin")
@@ -1496,6 +1549,18 @@ def update_order_by_pharmacy_admin(
     if not order:
         raise HTTPException(status_code=404, detail="Orden no encontrada")
 
+    # A reversal is an operator decision, never a callback or a bank refund.
+    if payload.status in {"cancelled","returned","refunded"}:
+        return reverse_pharmacy_order(db, order, payload, current_user.id)
+    if payload.status not in {"approved","admin_approved"} or payload.payment_status != "paid":
+        raise HTTPException(422, "Confirma el pago o utiliza la acción de cancelación o devolución.")
+    if order.status in {"cancelled","returned","refunded"}:
+        raise HTTPException(409, "El pedido está cerrado.")
+    if order.admin_verified and order.payment_status == "paid":
+        return {"message":"Pago ya confirmado", "order":order_to_dict(order)}
+    if order.status not in {"created","pending","paid","approved","admin_approved","approved_for_logistics"}:
+        raise HTTPException(409, "El pedido ya avanzó de etapa.")
+    order.paid_at = order.paid_at or datetime.utcnow()
     was_paid = order.payment_status == "paid"
     if payload.payment_status is not None:
         order.payment_status = payload.payment_status
@@ -1606,12 +1671,16 @@ def update_order_by_pharmacy_logistics(
     if not order:
         raise HTTPException(status_code=404, detail="Orden no encontrada")
 
-    if not getattr(order, "admin_verified", False):
+    if order.payment_status != "paid" or order.status in {"cancelled","returned","refunded"} or not getattr(order, "admin_verified", False):
         raise HTTPException(
             status_code=403,
             detail="La orden todavía no ha sido aprobada por Farmacia",
         )
 
+    transitions = {"prepared":{"approved","admin_approved","approved_for_logistics","paid","preparing","prepared"},
+                   "shipped":{"prepared","shipped"}, "delivered":{"shipped","delivered"}}
+    if payload.status is not None and order.status not in transitions.get(payload.status,set()):
+        raise HTTPException(409,"La etapa del pedido ha cambiado. Actualiza Logística.")
     if payload.status == "shipped":
         carrier = (payload.carrier if payload.carrier is not None else order.carrier or "").strip()
         number = (payload.tracking_number if payload.tracking_number is not None else order.tracking_number or "").strip()

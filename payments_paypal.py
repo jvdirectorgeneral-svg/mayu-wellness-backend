@@ -447,7 +447,7 @@ def get_payment_by_paypal_order_id(
         paypal_order_id=paypal_order_id
     ).first()
 
-    if not payment:
+    if not payment or (payment.provider == "payphone" and payment.payment_type == "marketplace_pharmacy"):
         raise HTTPException(status_code=404, detail="Pago no encontrado")
 
     return {
@@ -551,7 +551,7 @@ def capture_payment_by_order_id(paypal_order_id: str, db: Session):
         paypal_order_id=paypal_order_id
     ).first()
 
-    if not payment:
+    if not payment or (payment.provider == "payphone" and payment.payment_type == "marketplace_pharmacy"):
         raise HTTPException(status_code=404, detail="Pago no encontrado")
 
     if payment.status in ["paid", "verified"]:
@@ -647,7 +647,7 @@ def verify(
         models.MembershipPayment.id == payment_id
     ).first()
 
-    if not payment:
+    if not payment or (payment.provider == "payphone" and payment.payment_type == "marketplace_pharmacy"):
         raise HTTPException(status_code=404, detail="Pago no encontrado")
 
     if payment.status not in ["paid", "verified", "created", "pending"]:
@@ -747,7 +747,7 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
                 paypal_order_id=order_id
             ).first()
 
-            if payment and payment.status not in ["verified"]:
+            if payment and payment.status != "verified" and not (payment.provider == "payphone" and payment.payment_type == "marketplace_pharmacy"):
                 payment.status = "paid"
                 payment.paid_at = datetime.utcnow()
                 payment.raw_payload = json.dumps(event)

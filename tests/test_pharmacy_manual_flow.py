@@ -1,0 +1,116 @@
+"""Local-only order lifecycle tests. No provider, email or stock service is contacted."""
+import asyncio
+import json
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+import marketplace as market
+import marketplace_paypal as fulfillment
+import models
+from routers import payphone as pay
+
+class ManualPayments(unittest.TestCase):
+    def setUp(self):
+        eng = create_engine("sqlite://")
+        self.addCleanup(eng.dispose)
+        for cls in (models.MarketplaceCategory,models.MarketplaceProduct,models.MarketplaceStockPool,
+                    models.MarketplaceStockPresentation,models.MarketplaceOrder,models.MarketplaceOrderItem,
+                    models.MarketplaceOrderTrackingHistory,models.MembershipPayment):
+            cls.__table__.create(eng)
+        self.db = self.enterContext(Session(eng, autoflush=False))
+        self.admin = SimpleNamespace(id=3,role="pharmacy_admin", is_active=True)
+        self.buyer = SimpleNamespace(id=8,role="customer",is_active=True)
+        self.stockroom = SimpleNamespace(id=4, role="pharmacy_logistics",is_active=True)
+        self.db.add(models.MarketplaceCategory(id=2,name="Ficticia"))
+        self.db.add(models.MarketplaceProduct(id=1,name="Prueba",category_id=2,price=3,stock=15))
+        self.db.commit()
+        for mod, attr in ((market,"upsert_marketing_contact"),(market,"send_marketplace_order_received_email"),
+              (market,"notify_customer_order"),(market,"safe_send_push_to_roles"),(pay,"safe_send_push_to_roles"),
+              (fulfillment,"safe_send_push_to_roles"),(fulfillment,"upsert_marketing_contact")):
+            self.enterContext(patch.object(mod,attr))
+        self.mail_wa=self.enterContext(patch.object(market,"notify_pharmacy_purchase_confirmed"))
+        self.mail_card=self.enterContext(patch.object(pay,"notify_pharmacy_purchase_confirmed"))
+
+    def wa(self, owner=True):
+        result = market.create_marketplace_order(market.MarketplaceOrderCreate(
+            items=[{"product_id":1,"quantity":2}],customer_name="Prueba",customer_phone="000",
+            customer_email="demo@example.invalid"), self.db, self.buyer if owner else None)
+        return result["order"]["id"]
+
+    def act(self, id, state, **kw):
+        return market.update_order_by_pharmacy_admin(id,market.MarketplaceOrderAdminUpdate(
+            status=state,shipping_notes="Prueba de operación",**kw),self.db,self.admin)["order"]
+
+    def stock(self):
+        return self.db.get(models.MarketplaceProduct,1).stock
+
+    def test_whatsapp_manual_cancellation_and_ownership(self):
+        i=self.wa()
+        self.assertEqual(market.get_marketplace_order(i,self.db,self.buyer)["payment_status"],"pending")
+        self.assertEqual(market.get_admin_orders(self.db,self.stockroom)["items"],[])
+        with self.assertRaises(HTTPException):
+            market.get_marketplace_order(i,self.db,SimpleNamespace(id=9,role="customer"))
+        guest=self.wa(False)
+        with self.assertRaises(HTTPException):
+            market.get_marketplace_order(guest,self.db,self.buyer)
+        self.assertEqual(self.stock(),11)
+        for _ in range(2):
+            self.assertEqual(self.act(i,"cancelled")["payment_status"],"not_confirmed")
+        self.assertEqual(self.stock(),13)
+        self.mail_wa.assert_not_called()
+        with self.assertRaises(HTTPException): self.act(i,"admin_approved",payment_status="paid")
+
+    def test_manual_shipped_return_and_refund_require_separate_decisions(self):
+        for restock in (True,False):
+            start=self.stock()
+            i=self.wa()
+            for _ in range(2): self.act(i,"admin_approved",payment_status="paid")
+            self.assertTrue(any(o["id"]==i for o in market.get_admin_orders(self.db,self.stockroom)["items"]))
+            for state,info in (("prepared",{}),("shipped",{"carrier":"Prueba","tracking_number":"TEST","tracking_url":"https://example.invalid/guia"})):
+                market.update_order_by_pharmacy_logistics(i,market.MarketplaceOrderLogisticsUpdate(status=state,**info),self.db,self.stockroom)
+            with self.assertRaises(HTTPException): self.act(i,"cancelled")
+            with self.assertRaises(HTTPException): self.act(i,"returned")
+            for _ in range(2): self.assertEqual(self.act(i,"returned",restock_return=restock)["payment_status"],"refund_pending")
+            with self.assertRaises(HTTPException): self.act(i,"refunded")
+            for _ in range(2): self.assertEqual(self.act(i,"refunded",refund_reference="TEST-ref")["payment_status"],"refunded")
+            self.assertEqual(self.stock(),start if restock else start-2)
+        self.assertEqual(self.mail_wa.call_count,2)
+
+    def test_payphone_only_operator_can_move_the_order_and_credit_once(self):
+        with patch.object(pay,"payphone_headers"), patch.object(pay,"PAYPHONE_STORE_ID","fake"), patch.object(
+              pay,"send_pharmacy_order_received_email"), patch.object(pay,"send_pharmacy_payphone_request_alert"), patch.object(
+              pay,"resolve_marketplace_buyer_user",return_value=SimpleNamespace(id=8,name="Demo",phone="000",email="demo@example.invalid")):
+            cart=pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(buyer_name="Demo",
+                 buyer_phone="000",buyer_email="demo@example.invalid",items=[{"product_id":1,"quantity":2}]),self.db,buyer_account_id=8)
+        ref=cart["clientTransactionId"]
+        p=self.db.get(models.MembershipPayment,cart["payment_id"])
+        with patch.object(pay,"create_payphone_link",return_value={"link":"https://example.invalid/pay"}):
+            pay.start_pharmacy_reservation(p.id,cart["payment_url"].split("#")[1],self.db)
+        for status in ("approved","pending"):
+            asyncio.run(pay.payphone_webhook({"clientTransactionId":ref,"status":status},self.db))
+        with patch.object(pay,"confirm_payphone_button_transaction",return_value={"status":"approved","transactionId":"TEST"}):
+            response=pay.payphone_response(123,ref,db=self.db)
+        self.assertIn("Pago en revisión",response.body.decode())
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(),0)
+        self.mail_card.assert_not_called()
+        with self.assertRaises(HTTPException): pay.confirm_marketplace_payphone_payment(pay.PayphoneConfirmRequest(clientTransactionId=ref),self.db)
+        self.db.get(models.MarketplaceProduct,1).price=5
+        self.db.commit()
+        with self.assertRaises(HTTPException):
+            pay.admin_confirm_pharmacy_payphone_payment(p.id,self.db,self.stockroom)
+        for _ in range(2): pay.admin_confirm_pharmacy_payphone_payment(p.id,self.db,self.admin)
+        o=self.db.query(models.MarketplaceOrder).one()
+        self.assertEqual((o.status,o.total,o.buyer_account_id,self.stock()),("admin_approved",6,8,13))
+        self.mail_card.assert_called_once()
+        public=pay.confirm_marketplace_payphone_payment(pay.PayphoneConfirmRequest(clientTransactionId=ref),self.db)
+        self.assertEqual(public["pharmacy_fulfillment"],{"marketplace_order_code":o.order_code})
+        for _ in range(2): self.assertEqual(self.act(o.id,"cancelled")["payment_status"],"refund_pending")
+        self.assertEqual(self.stock(),15)
+        with self.assertRaises(HTTPException): pay.admin_confirm_pharmacy_payphone_payment(p.id,self.db,self.admin)
+        self.act(o.id,"refunded",refund_reference="TEST-ref")
+        self.assertEqual(self.stock(),15)

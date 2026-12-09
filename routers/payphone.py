@@ -9,7 +9,7 @@ import json
 import html
 import logging
 from datetime import datetime, timezone
-from typing import Optional, Literal, List
+from typing import Annotated, Optional, Literal, List
 
 import requests
 from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
@@ -19,16 +19,18 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
-from dependencies import get_current_user
+from dependencies import get_checkout_user, get_current_user
 import models
 from member_cards import get_or_create_card
 from marketplace_paypal import (
     fulfill_education_payment_if_needed,
     fulfill_pharmacy_payment_if_needed,
+    pharmacy_order_for_payment,
     get_original_payment_payload,
     resolve_marketplace_buyer_user,
 )
 from pharmacy_loyalty import sync_marketplace_loyalty_wallet_after_commit
+from pharmacy_stock_release import restore_pharmacy_reservation
 from marketplace import (
     check_inventory,
     is_essential_oil,
@@ -40,6 +42,7 @@ from marketplace_email_style import marketplace_email
 from notification_service import (
     add_tracking_history,
     pharmacy_order_product_rows,
+    notify_pharmacy_purchase_confirmed,
     send_pharmacy_order_received_email,
     mayu_email_header,
     safe_send_email,
@@ -641,6 +644,7 @@ def process_membership_initial_confirmation(
 def build_marketplace_payphone_payment(
     payload: PayphoneMarketplaceCartRequest,
     db: Session,
+    buyer_account_id=None,
 ):
     clean_item_type = payload.item_type.strip().lower()
 
@@ -737,7 +741,7 @@ def build_marketplace_payphone_payment(
 
     user = resolve_marketplace_buyer_user(
         db,
-        payload.user_id,
+        buyer_account_id if clean_item_type == "pharmacy" else payload.user_id,
         payload.buyer_name,
         payload.buyer_phone,
         payload.buyer_email,
@@ -747,6 +751,10 @@ def build_marketplace_payphone_payment(
     buyer_phone = (payload.buyer_phone or user.phone or "").strip()
     buyer_email = (payload.buyer_email or user.email or "").strip()
 
+    if clean_item_type == "pharmacy" and not buyer_account_id:
+        buyer_name = (payload.buyer_name or "").strip()
+        buyer_phone = (payload.buyer_phone or "").strip()
+        buyer_email = (payload.buyer_email or "").strip()
     if not buyer_name:
         raise HTTPException(status_code=400, detail="El nombre es obligatorio")
 
@@ -759,7 +767,7 @@ def build_marketplace_payphone_payment(
     if total <= 0:
         raise HTTPException(status_code=400, detail="El total debe ser mayor a cero")
 
-    client_transaction_id = generate_client_transaction_id("MP")
+    client_transaction_id = ("MP" + secrets.token_hex(7)[:13].upper() if clean_item_type == "pharmacy" else generate_client_transaction_id("MP"))
     description = (
         f"Mayu Educación - {len(items_data)} contenidos"
         if clean_item_type == "education"
@@ -795,6 +803,7 @@ def build_marketplace_payphone_payment(
             "marketplace": {
                 "item_type": clean_item_type,
                 "inventory_reserved": reserved,
+                "buyer_account_id": buyer_account_id if reserved else None,
                 "inventory_debits": inventory_debits,
                 "items": [
                     {
@@ -928,6 +937,19 @@ def confirm_marketplace_payphone_payment(
     if payment.payment_type not in {"marketplace_pharmacy", "marketplace_education"}:
         raise HTTPException(status_code=400, detail="Este pago no pertenece a Marketplace")
 
+    if payment.provider != "payphone":
+        raise HTTPException(404, "Pago no encontrado")
+    if payment.payment_type == "marketplace_pharmacy":
+        if payload.clientTransactionId not in {payment.payment_reference, payment.paypal_order_id} or not payload.clientTransactionId:
+            raise HTTPException(404, "Pago no encontrado")
+        if not approved_by:
+            ensure_not_declined(payment)
+            order = pharmacy_order_for_payment(db, payment)
+            if order and order.admin_verified and order.admin_verified_by and order.payment_status == "paid":
+                return {"success": True, "payment_status": "paid",
+                        "pharmacy_fulfillment": {"marketplace_order_code": order.order_code}}
+            raise HTTPException(409, "Pago pendiente de verificación manual por Administración.")
+
     payment = lock_payment(db, payment.id)
     if window.expire_locked(db, payment, window.utcnow(), restore_pharmacy_reservation):
         db.commit()
@@ -941,24 +963,15 @@ def confirm_marketplace_payphone_payment(
             ),
         )
 
-    payphone_payload = {
-        "id": payload.id,
-        "clientTransactionId": payload.clientTransactionId or payment.payment_reference,
-        "transactionId": payload.transactionId,
-        "source": "manual_confirm_after_link_payment",
-        "note": (
-            "Confirmación manual del link PayPhone. "
-            "Se procesa el pedido marketplace, puntos y Wallet."
-        ),
-    }
-
-    pharmacy_fulfillment = fulfill_pharmacy_payment_if_needed(payment, db)
+    pharmacy_fulfillment = fulfill_pharmacy_payment_if_needed(payment, db, manual_admin_id=approved_by)
     education_fulfillment = fulfill_education_payment_if_needed(payment, db)
 
     # Cuando Farmacia confirma manualmente un cobro PayPhone, esa misma acción
     # constituye la aprobación administrativa. La orden debe quedar visible de
     # inmediato en Logística, sin exigir un segundo botón oculto en otro panel.
     logistics_notified = False
+    if approved_by and payment.payment_type == "marketplace_pharmacy" and not pharmacy_fulfillment:
+        raise HTTPException(409, "No se pudo formar el pedido. Revisa su reserva.")
     if pharmacy_fulfillment and approved_by:
         order_id = pharmacy_fulfillment.get("marketplace_order_id")
         order = (
@@ -982,16 +995,16 @@ def confirm_marketplace_payphone_payment(
                     "Pago PayPhone verificado por Farmacia. Pedido enviado a Logística.",
                     approved_by,
                 )
-                safe_send_push_to_roles(
-                    db,
-                    {"pharmacy_logistics", "logistics"},
-                    "Pedido listo para preparar",
-                    f"El pedido {order.order_code} fue aprobado por Farmacia.",
-                )
                 logistics_notified = True
 
     db.commit()
     db.refresh(payment)
+
+    if logistics_notified:
+        if not pharmacy_fulfillment.get("already_created"):
+            notify_pharmacy_purchase_confirmed(db, order)
+        safe_send_push_to_roles(db, {"pharmacy_logistics", "logistics"}, "Pedido listo para preparar",
+                                f"El pedido {order.order_code} fue aprobado por Farmacia.")
 
     if pharmacy_fulfillment and pharmacy_fulfillment.get("loyalty"):
         pharmacy_fulfillment["loyalty"] = sync_marketplace_loyalty_wallet_after_commit(
@@ -1145,8 +1158,9 @@ def create_membership_initial_payment(
 def create_marketplace_payphone_cart_order(
     payload: PayphoneMarketplaceCartRequest,
     db: Session = Depends(get_db),
+    buyer: Annotated[Optional[models.User], Depends(get_checkout_user)] = None,
 ):
-    return build_marketplace_payphone_payment(payload, db)
+    return build_marketplace_payphone_payment(payload, db, buyer.id if buyer else None)
 
 
 @router.post("/marketplace/confirm-order")
@@ -1168,7 +1182,7 @@ def list_pending_pharmacy_payphone_payments(
         .filter(
             models.MembershipPayment.provider == "payphone",
             models.MembershipPayment.payment_type == "marketplace_pharmacy",
-            models.MembershipPayment.status.in_(["created", "pending", window.WAITING]),
+            models.MembershipPayment.status.in_(["created", "pending", "provider_review", "provider_failed", "failed", window.WAITING]),
         )
         .order_by(models.MembershipPayment.created_at.desc())
         .limit(100)
@@ -1184,6 +1198,7 @@ def list_pending_pharmacy_payphone_payments(
             "client_transaction_id": payment.payment_reference or payment.paypal_order_id,
             "created_at": payment.created_at,
             "awaiting_attempt": payment.status == window.WAITING,
+            "review_status": payment.status,
             "amount": float(payment.amount or 0),
             "currency": payment.currency,
             "buyer_name": buyer.get("name"),
@@ -1290,52 +1305,6 @@ def ensure_not_declined(payment):
         raise HTTPException(status_code=409, detail="Este pago ya fue marcado como no confirmado.")
 
 
-def restore_pharmacy_reservation(db, marketplace):
-    if marketplace.get("inventory_reserved") is not True:
-        return False
-    error = "No se pudo identificar el saldo original de la reserva. Revisa el inventario antes de continuar."
-    debits = marketplace.get("inventory_debits")
-    if debits is None:
-        # Old links recorded cart lines only. Presentation bindings cannot be
-        # reassigned through the catalog. Essential oils could never be bought
-        # before they had a pool. Other products might since have been linked.
-        debits = []
-        for item in marketplace.get("items") or []:
-            if not isinstance(item, dict) or type(item.get("product_id")) is not int:
-                raise HTTPException(409, error)
-            product = db.get(models.MarketplaceProduct, item["product_id"])
-            qty = item.get("quantity")
-            if not product or type(qty) is not int or qty <= 0:
-                raise HTTPException(409, error)
-            variant = product.stock_presentation
-            if variant is None:
-                debits.append({"kind": "product", "id": product.id, "amount": qty, "unit": "unit"})
-            elif is_essential_oil(product) and variant.pool.unit == "ml":
-                debits.append({"kind": "pool", "id": variant.pool_id, "amount": qty * variant.amount, "unit": "ml"})
-            else:
-                raise HTTPException(409, error)
-    if not isinstance(debits, list) or not debits:
-        raise HTTPException(409, error)
-    totals = {}
-    for line in debits:
-        if not isinstance(line, dict) or line.get("kind") not in {"pool", "product"} or type(line.get("id")) is not int or type(line.get("amount")) is not int or line["amount"] <= 0 or not isinstance(line.get("unit"), str):
-            raise HTTPException(409, error)
-        key = (line["kind"], line["id"], line["unit"])
-        totals[key] = totals.get(key, 0) + line["amount"]
-    credits = []
-    for (kind, row_id, unit), amount in sorted(totals.items()):
-        model = models.MarketplaceStockPool if kind == "pool" else models.MarketplaceProduct
-        row = db.query(model).filter_by(id=row_id).with_for_update().populate_existing().first()
-        if row is None or (kind == "pool" and (row.balance is None or row.unit != unit)) or (
-            kind == "product" and (row.stock_presentation is not None or unit != "unit")
-        ):
-            raise HTTPException(409, error)
-        credits.append((row, "balance" if kind == "pool" else "stock", amount))
-    for row, field, amount in credits:
-        setattr(row, field, getattr(row, field) + amount)
-    return True
-
-
 @router.post("/marketplace/admin/payments/{payment_id}/decline")
 def admin_decline_pharmacy_payphone_payment(
     payment_id: int,
@@ -1349,7 +1318,7 @@ def admin_decline_pharmacy_payphone_payment(
     has_order = any(db.query(models.MarketplaceOrder.id).filter(
         models.MarketplaceOrder.raw_payment_payload.contains(json.dumps(ref))
     ).first() for ref in refs)
-    if payment.status not in {"created", "pending", window.WAITING} or payment.paid_at or payment.admin_verified or payment.order_id or has_order:
+    if payment.status not in {"created", "pending", "provider_review", "provider_failed", "failed", window.WAITING} or payment.paid_at or payment.admin_verified or payment.order_id or has_order:
         raise HTTPException(409, "Solo se puede liberar un pago pendiente sin pedido confirmado.")
     original = get_original_payment_payload(payment)
     if not isinstance(original.get("marketplace"), dict):
@@ -1386,7 +1355,16 @@ def admin_confirm_pharmacy_payphone_payment(
     if window.expire_locked(db, payment, window.utcnow(), restore_pharmacy_reservation):
         db.commit()
     ensure_not_declined(payment)
-    if payment.status not in {"paid", "verified"}:
+    if payment.status == window.WAITING:
+        raise HTTPException(409, "Todavía no se inició el pago.")
+    existing = pharmacy_order_for_payment(db, payment, lock=True)
+    if existing and existing.status in {"cancelled","returned","refunded"}:
+        raise HTTPException(409, "El pedido ya está cerrado.")
+    if existing and existing.admin_verified and existing.payment_status == "paid":
+        return {"success": True, "payment_status":"paid","already_confirmed":True}
+    if existing and existing.status in {"shipped","delivered","prepared"}:
+        raise HTTPException(409, "Revisa este pedido que ya pasó a Logística.")
+    if not payment.admin_verified_by or not payment.admin_verified or payment.status not in {"paid","verified"}:
         payment.status = "paid"
         payment.paid_at = datetime.utcnow()
         payment.admin_verified = True
@@ -1401,13 +1379,13 @@ def admin_confirm_pharmacy_payphone_payment(
                 "note": "Pago comprobado manualmente en PayPhone Business",
             },
         })
-        db.commit()
+        db.flush()
     return confirm_marketplace_payphone_payment(
         PayphoneConfirmRequest(
             clientTransactionId=payment.payment_reference or payment.paypal_order_id
         ),
         db,
-        approved_by=current_user.id,
+        approved_by=payment.admin_verified_by,
     )
 
 
@@ -1476,16 +1454,8 @@ async def payphone_webhook(
         }
 
     if payment.payment_type == "marketplace_pharmacy":
-        payment = lock_payment(db, payment.id)
-        if payment.status == window.WAITING:
-            # No PayPhone link exists until the explicit start has committed.
-            return {"success": True, "payment_status": payment.status}
-        if payment.status in {"not_confirmed", window.EXPIRED}:
-            if is_payphone_paid(payload):
-                record_late_payment(db, payment, payload.get("transactionId"))
-            return {"success": True, "payment_status": payment.status}
-        if not is_payphone_paid(payload) and (payment.paid_at or payment.status in {"paid", "verified"}):
-            return {"success": True, "payment_status": payment.status}
+        # This public notice has no authority over payment, stock or fulfillment.
+        return {"success": True}
 
     if is_payphone_paid(payload):
         if payment.payment_type in {"marketplace_pharmacy", "marketplace_education"}:
@@ -1538,6 +1508,12 @@ def pharmacy_purchase_complete(order_code=None):
                         headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
+def pharmacy_review_page(reference):
+    template = (_CHECKOUT_TEMPLATES / "pharmacy_manual_review.html").read_text()
+    return HTMLResponse(template.replace("{{order}}",html.escape(str(reference))).replace("{{catalog}}",window.PUBLIC_MARKETPLACE),
+                        headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+
+
 @router.get("/response")
 def payphone_response(
     id: Optional[int] = None,
@@ -1556,23 +1532,36 @@ def payphone_response(
         transaction_id=transactionId,
         payphone_id=id,
     )
-    if not payment:
+    if not payment or payment.provider != "payphone":
         return RedirectResponse(f"{PAYPHONE_WEB_RETURN_URL}?payphone=not_found", status_code=302)
 
-    if payment.payment_type == "marketplace_pharmacy" and payment.status == window.WAITING:
-        return RedirectResponse(window.PUBLIC_MARKETPLACE, status_code=302)
-    confirmation = confirm_payphone_button_transaction(id, clientTransactionId)
     if payment.payment_type == "marketplace_pharmacy":
+        if clientTransactionId != payment.paypal_order_id:
+            return RedirectResponse(window.PUBLIC_MARKETPLACE, status_code=302)
+        if payment.status == window.WAITING:
+            return RedirectResponse(window.PUBLIC_MARKETPLACE, status_code=302)
+        # Provider evidence is only advisory. A transient error must not change a decision.
+        try:
+            evidence = confirm_payphone_button_transaction(id, clientTransactionId)
+        except HTTPException:
+            evidence = None
         payment = lock_payment(db, payment.id)
-        if payment.status in {"not_confirmed", window.EXPIRED}:
-            late_approval = is_payphone_paid(confirmation)
-            if late_approval:
-                record_late_payment(db, payment, confirmation.get("transactionId"))
-            result = "review" if late_approval else "failed"
-            return RedirectResponse(f"{PAYPHONE_WEB_RETURN_URL}?payphone={result}", status_code=302)
-        if not is_payphone_paid(confirmation) and (payment.paid_at or payment.status in {"paid", "verified"}):
-            return pharmacy_purchase_complete()
-
+        order = pharmacy_order_for_payment(db, payment)
+        if order and order.admin_verified and order.payment_status == "paid":
+            return pharmacy_purchase_complete(order.order_code)
+        if payment.status in {"not_confirmed", window.EXPIRED} or (order and order.status in {"cancelled","returned","refunded"}):
+            late = isinstance(evidence, dict) and is_payphone_paid(evidence)
+            if late and not order:
+                record_late_payment(db, payment, evidence.get("transactionId"))
+            return RedirectResponse(f"{window.PUBLIC_MARKETPLACE}?payphone={'review' if late else 'failed'}", status_code=302)
+        if isinstance(evidence,dict) and payment.status in {"pending","created","provider_failed","provider_review","failed"}:
+            if is_payphone_paid(evidence):
+                payment.status = "provider_review"
+            elif payment.status != "provider_review" and str(evidence.get("transactionStatus","")).lower() in {"canceled","cancelled","rejected"}:
+                payment.status = "provider_failed"
+            db.commit()
+        return pharmacy_review_page(clientTransactionId)
+    confirmation = confirm_payphone_button_transaction(id, clientTransactionId)
     if not is_payphone_paid(confirmation):
         previous_payload = payment.raw_payload
         payment.status = "failed"
@@ -1648,8 +1637,16 @@ def pharmacy_reservation_status(payment_id: int, key: str = Form(..., max_length
         title, msg = "Pago iniciado", "Puedes continuar con el pago con tarjeta. Si ya pagaste, vuelve al Marketplace."
     elif p.status == window.EXPIRED:
         title, msg = "Orden rechazada", window.EXPIRED_TEXT
+    elif p.status in {"provider_review","provider_failed","failed"}:
+        title, msg = "Pago en revisión", "Administración revisará el pago. Recibirás la confirmación por correo."
     elif p.status in {"paid", "verified"}:
-        title, msg = "Pago aprobado", "Tu compra está confirmada. Revisa tu correo electrónico."
+        order = pharmacy_order_for_payment(db, p)
+        if order and order.admin_verified and order.payment_status == "paid":
+            title, msg = "Pago aprobado", "Tu compra está confirmada. Revisa tu correo electrónico."
+        elif order and order.status in {"cancelled","returned","refunded"}:
+            title, msg = "Pedido cerrado", "Consulta a Marketplace Mayu si necesitas ayuda con el pedido."
+        else:
+            title, msg = "Pago en revisión", "Administración comprobará el pago."
     else:
         title, msg = "Pago no confirmado", "Esta reserva ya no está disponible para pagar."
     return {"title": title, "message": msg, "reference": p.paypal_order_id,

@@ -16,12 +16,12 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 # dependency also lets the test run with the macOS system Python (3.9), while
 # production uses datetime.UTC through the real authentication module.
 dependencies = ModuleType("dependencies")
-dependencies.get_current_user = lambda: None
+dependencies.get_current_user = dependencies.get_checkout_user = lambda: None
 sys.modules.setdefault("dependencies", dependencies)
 for module_name, names in {
     "marketing_contacts": ["upsert_marketing_contact"],
     "notification_service": [
-        "add_tracking_history", "mayu_email_header", "notify_customer_order",
+        "SHIPPING_CALL_NOTICE", "shipment_notes","add_tracking_history", "mayu_email_header", "notify_customer_order",
         "safe_send_email", "safe_send_push_to_roles", "pharmacy_order_date",
         "notify_pharmacy_purchase_confirmed", "send_pharmacy_order_received_email",
     ],

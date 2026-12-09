@@ -45,6 +45,7 @@ class CheckoutWindowTests(unittest.TestCase):
         st.enter_context(patch.object(api,"PAYPHONE_STORE_ID","fake"))
         self.provider=st.enter_context(patch.object(api,"create_payphone_link",return_value={"link":"https://example.invalid/pay"}))
         self.cart=api.build_marketplace_payphone_payment(api.PayphoneMarketplaceCartRequest(
+            buyer_name="Demo", buyer_phone="000", buyer_email="demo@example.invalid",
             items=[{"product_id":1,"quantity":2},{"product_id":2,"quantity":3}]),self.db)
         self.id=self.cart["payment_id"]
         self.p=self.db.get(models.MembershipPayment,self.id)

@@ -8,6 +8,7 @@ from auth import SECRET_KEY, ALGORITHM
 import models
 
 security = HTTPBearer()
+optional_security = HTTPBearer(auto_error=False)
 
 
 # =========================
@@ -57,3 +58,10 @@ def get_current_user(
         raise HTTPException(status_code=403, detail="Usuario desactivado")
 
     return user
+
+
+def get_checkout_user(credentials: HTTPAuthorizationCredentials = Depends(optional_security),
+                      db: Session = Depends(get_db)):
+    if credentials is None:
+        return None
+    return get_current_user(credentials, db)

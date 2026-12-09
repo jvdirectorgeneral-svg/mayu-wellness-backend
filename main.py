@@ -48,6 +48,8 @@ Base.metadata.create_all(bind=engine)
 # marketing tables before CRM fields were added.
 with engine.begin() as connection:
     for statement in (
+        "ALTER TABLE marketplace_orders ADD COLUMN IF NOT EXISTS buyer_account_id INTEGER",
+        "CREATE INDEX IF NOT EXISTS ix_marketplace_orders_buyer_account_id ON marketplace_orders(buyer_account_id)",
         "CREATE INDEX IF NOT EXISTS ix_pharmacy_checkout_window ON membership_payments(created_at,id) "
         "WHERE status IN ('awaiting_payphone_attempt','rejected_no_attempt')",
         "ALTER TABLE marketing_contacts ADD COLUMN IF NOT EXISTS city VARCHAR",

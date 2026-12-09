@@ -999,6 +999,9 @@ def verify_payment(payment_id: int, db: Session = Depends(get_db), current_user:
     if not payment:
         raise HTTPException(status_code=404, detail="Pago no encontrado")
 
+    if payment.provider == "payphone" and payment.payment_type == "marketplace_pharmacy":
+        raise HTTPException(409, "Revisa este cobro en Administración de Farmacia.")
+
     already_verified = bool(payment.admin_verified)
 
     user = db.query(User).filter(User.id == payment.user_id).first()
