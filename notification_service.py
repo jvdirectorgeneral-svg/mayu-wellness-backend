@@ -258,10 +258,13 @@ DELIVERED_ORDER_MESSAGES = (
 )
 
 
-def delivered_order_closing(order_code: str) -> str:
+def delivered_order_closing(order_code: str, customer_name: Optional[str] = None) -> str:
     # Vary the message between orders and keep it stable if the same email is resent.
     digest = sha256(order_code.encode("utf-8")).digest()
     message = DELIVERED_ORDER_MESSAGES[int.from_bytes(digest, "big") % len(DELIVERED_ORDER_MESSAGES)]
+    name_parts = (customer_name or "").split(maxsplit=1)
+    if name_parts:
+        message = f"{name_parts[0]}, {message[0].lower()}{message[1:]}"
     return (
         marketplace_whatsapp_contact()
         + f"<p>{html.escape(message)}</p>"
@@ -286,7 +289,7 @@ def notify_customer_order(
     order_date = ""
     doctor_notice = ""
     closing = (
-        delivered_order_closing(order.order_code)
+        delivered_order_closing(order.order_code, order.customer_name)
         if include_delivery
         else "<p>Gracias por confiar en Mayu Wellness Club.</p>"
     )

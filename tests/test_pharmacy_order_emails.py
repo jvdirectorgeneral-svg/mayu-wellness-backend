@@ -23,8 +23,16 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
             self.assertEqual(closing, mail.delivered_order_closing(code))
             matches = [m for m in mail.DELIVERED_ORDER_MESSAGES if m in closing]
             self.assertEqual(len(matches), 1)
+            message = matches[0]
+            personalized = f"<p>María-José, {message[0].lower()}{message[1:]}</p>"
+            self.assertIn(personalized, mail.delivered_order_closing(code, "  María-José   Pérez "))
             used.update(matches)
         self.assertEqual(used, set(mail.DELIVERED_ORDER_MESSAGES))
+
+    def test_delivered_closing_with_blank_name_or_html_characters(self):
+        for name in (None, "", "   "):
+            self.assertEqual(mail.delivered_order_closing("demo", name), mail.delivered_order_closing("demo"))
+        self.assertIn("<p>Ana&lt;&amp;&gt;, ", mail.delivered_order_closing("demo", "Ana<&> Pérez"))
 
     def test_whatsapp_card_and_logistics(self):
         engine = create_engine("sqlite://")
@@ -93,7 +101,8 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
         sent.assert_called_once()
         _, subject, delivered = sent.call_args.args
         self.assertEqual(subject, 'Mayu, pedido entregado')
-        self.assertEqual(sum(message in delivered for message in mail.DELIVERED_ORDER_MESSAGES), 1)
+        self.assertEqual(sum(f"<p>Demo, {m[0].lower()}{m[1:]}</p>" in delivered
+                             for m in mail.DELIVERED_ORDER_MESSAGES), 1)
         self.assertNotIn('Gracias por confiar en Mayu', delivered)
         self.assertIn('href="https://mayuecuador.com/marketplacemayu/"', delivered)
         self.assertIn('href="https://wa.me/593960245139"', delivered)
