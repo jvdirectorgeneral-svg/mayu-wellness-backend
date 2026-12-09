@@ -38,6 +38,8 @@ from marketplace import (
 )
 from notification_service import (
     add_tracking_history,
+    pharmacy_order_product_rows,
+    send_pharmacy_order_received_email,
     mayu_email_header,
     safe_send_email,
     safe_send_push_to_roles,
@@ -65,93 +67,6 @@ DEFAULT_PHARMACY_ORDER_ALERT_EMAILS = (
     "auxfarmaciaquito@gmail.com,"
     "auxiliarcontablefarmacia@gmail.com"
 )
-
-
-def pharmacy_order_product_rows(items: list) -> str:
-    return "".join(
-        f"<li>{html.escape(str(item.get('title') or 'Producto'))} "
-        f"x{int(item.get('quantity') or 0)} — "
-        f"${float(item.get('total') or 0):.2f} USD</li>"
-        for item in items
-    )
-
-
-def send_pharmacy_order_received_email(
-    client_transaction_id: str,
-    buyer_name: str,
-    buyer_email: str,
-    total: float,
-    items: list,
-    city: Optional[str],
-    address: Optional[str],
-    doctor_identifier: Optional[str] = None,
-    pharmacy_loyalty_identifier: Optional[str] = None,
-    wellness_code: Optional[str] = None,
-    discount_amount: float = 0,
-):
-    """Correo comercial para el comprador, sin instrucciones administrativas."""
-    if not buyer_email or not buyer_email.strip():
-        return {"sent": False, "detail": "Compra sin correo del cliente"}
-
-    product_rows = pharmacy_order_product_rows(items)
-    delivery_rows = ""
-    if city or address:
-        delivery_rows = f"""
-        <h3>Datos de entrega</h3>
-        <table style="width:100%;border-collapse:collapse">
-          <tr><td><strong>Ciudad</strong></td><td>{html.escape(city or '-')}</td></tr>
-          <tr><td><strong>Dirección</strong></td><td>{html.escape(address or '-')}</td></tr>
-        </table>
-        """
-    benefit_rows = []
-    if doctor_identifier:
-        benefit_rows.append(
-            "<li><strong>Doctor Prescriptor:</strong> 22% por pago con "
-            "PayPhone/tarjeta. Se acredita al doctor cuando Farmacia confirma "
-            "el pago; no reduce el total del cliente.</li>"
-        )
-    if pharmacy_loyalty_identifier:
-        benefit_rows.append(
-            "<li><strong>Tarjeta de puntos Mayu:</strong> los puntos se acreditan "
-            "cuando Farmacia confirma el pago.</li>"
-        )
-    if wellness_code:
-        benefit_rows.append(
-            f"<li><strong>Socio Mayu Wellness Club:</strong> descuento del 10% "
-            f"aplicado (${float(discount_amount or 0):.2f} USD).</li>"
-        )
-    benefits_section = (
-        "<h3>Beneficios aplicados</h3><ul>" + "".join(benefit_rows) + "</ul>"
-        if benefit_rows
-        else "<p><strong>Modalidad:</strong> compra directa sin afiliaciones.</p>"
-    )
-    body = f"""
-    <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;color:#17201f">
-      {mayu_email_header("Compra recibida · Marketplace Mayu")}
-      <div style="padding:24px;border:1px solid #d9e4e1;border-top:0">
-        <h2 style="margin-top:0">Hemos recibido tu compra</h2>
-        <p>Hola {html.escape(buyer_name or 'Cliente')},</p>
-        <p>Estamos verificando el pago de tu pedido. Te enviaremos un nuevo correo
-        cuando la compra esté confirmada y entre a preparación.</p>
-        <table style="width:100%;border-collapse:collapse">
-          <tr><td><strong>Pedido</strong></td><td>{html.escape(client_transaction_id)}</td></tr>
-          <tr><td><strong>Estado</strong></td><td>Pago en verificación</td></tr>
-          <tr><td><strong>Total</strong></td><td>${total:.2f} USD</td></tr>
-        </table>
-        <h3>Resumen de tu compra</h3><ul>{product_rows}</ul>
-        {benefits_section}
-        {delivery_rows}
-        <p>Cuando el pedido sea enviado recibirás la transportadora, el número de
-        guía y el enlace de seguimiento.</p>
-        <p>Gracias por comprar en Marketplace Mayu.</p>
-      </div>
-    </div>
-    """
-    return safe_send_email(
-        buyer_email.strip(),
-        f"Recibimos tu compra · {client_transaction_id}",
-        body,
-    )
 
 
 def send_pharmacy_payphone_request_alert(
@@ -935,6 +850,7 @@ def build_marketplace_payphone_payment(
     buyer_order_email = None
     if clean_item_type == "pharmacy":
         buyer_order_email = send_pharmacy_order_received_email(
+            created_at=payment.created_at,
             client_transaction_id=client_transaction_id,
             buyer_name=buyer_name,
             buyer_email=buyer_email,

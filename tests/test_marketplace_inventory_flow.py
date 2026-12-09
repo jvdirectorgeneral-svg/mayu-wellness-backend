@@ -22,7 +22,8 @@ for module_name, names in {
     "marketing_contacts": ["upsert_marketing_contact"],
     "notification_service": [
         "add_tracking_history", "mayu_email_header", "notify_customer_order",
-        "safe_send_email", "safe_send_push_to_roles",
+        "safe_send_email", "safe_send_push_to_roles", "pharmacy_order_date",
+        "notify_pharmacy_purchase_confirmed", "send_pharmacy_order_received_email",
     ],
     "pharmacy_loyalty": [
         "credit_marketplace_order_if_paid",

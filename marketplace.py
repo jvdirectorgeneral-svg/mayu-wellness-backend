@@ -20,6 +20,9 @@ from notification_service import (
     add_tracking_history,
     mayu_email_header,
     notify_customer_order,
+    notify_pharmacy_purchase_confirmed,
+    pharmacy_order_date,
+    send_pharmacy_order_received_email,
     safe_send_email,
     safe_send_push_to_roles,
 )
@@ -508,6 +511,7 @@ def order_to_dict(order: models.MarketplaceOrder):
         "shipped_at": getattr(order, "shipped_at", None),
         "delivered_at": getattr(order, "delivered_at", None),
         "created_at": order.created_at,
+        "order_date_display": pharmacy_order_date(order.created_at),
         "paid_at": order.paid_at,
         "items": [
             {
@@ -616,50 +620,18 @@ def build_marketplace_whatsapp_message(order: models.MarketplaceOrder) -> str:
 
 
 def send_marketplace_order_received_email(order: models.MarketplaceOrder):
-    email = (order.customer_email or order.billing_email or "").strip()
-    if not email:
-        return {"sent": False, "detail": "Pedido sin correo"}
-    benefits = []
-    if order.doctor_prescriber_identifier:
-        benefits.append(
-            "Doctor Prescriptor: 30% por pedido WhatsApp/efectivo; se acredita "
-            "al doctor cuando Farmacia confirma la compra."
-        )
-    if order.pharmacy_loyalty_identifier:
-        benefits.append(
-            "Tarjeta de puntos Mayu: los puntos se acreditan cuando Farmacia "
-            "confirma la compra."
-        )
-    if order.discount_code:
-        benefits.append(
-            f"Socio Mayu Wellness Club: descuento del 10% aplicado "
-            f"(${float(order.discount_amount or 0):.2f} USD)."
-        )
-    if not benefits:
-        benefits.append("Compra directa sin afiliaciones.")
-    products = "".join(
-        f"<li>{html.escape(item.product_name_snapshot)} x{item.quantity} — "
-        f"${float(item.total_snapshot or 0):.2f} USD</li>"
-        for item in order.items
-    )
-    benefit_rows = "".join(f"<li>{html.escape(text)}</li>" for text in benefits)
-    return safe_send_email(
-        email,
-        f"Recibimos tu pedido · {order.order_code}",
-        f"""
-        <div style="max-width:680px;margin:auto;font-family:Arial,sans-serif;color:#17201f">
-          {mayu_email_header("Pedido recibido · Marketplace Mayu")}
-          <div style="padding:24px;border:1px solid #d9e4e1;border-top:0">
-            <p>Hola <strong>{html.escape(order.customer_name)}</strong>,</p>
-            <p>Recibimos tu pedido <strong>{html.escape(order.order_code)}</strong>.
-            Farmacia Mayu verificará y confirmará la compra antes de prepararla.</p>
-            <h3>Productos</h3><ul>{products}</ul>
-            <h3>Beneficios y reglas</h3><ul>{benefit_rows}</ul>
-            <p><strong>Total:</strong> ${float(order.total or 0):.2f} USD</p>
-            <p>Cuando sea enviado recibirás la transportadora, guía y tracking.</p>
-          </div>
-        </div>
-        """,
+    return send_pharmacy_order_received_email(
+        client_transaction_id=order.order_code,
+        buyer_name=order.customer_name,
+        buyer_email=order.customer_email or order.billing_email,
+        total=float(order.total or 0),
+        items=[{"title": item.product_name_snapshot, "quantity": item.quantity,
+                "total": item.total_snapshot} for item in order.items],
+        city=order.city, address=order.address,
+        doctor_identifier=order.doctor_prescriber_identifier,
+        pharmacy_loyalty_identifier=order.pharmacy_loyalty_identifier,
+        wellness_code=order.discount_code, discount_amount=float(order.discount_amount or 0),
+        created_at=order.created_at,
     )
 
 
@@ -1498,17 +1470,20 @@ def update_order_by_pharmacy_admin(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Confirmar el pago envía el correo de compra confirmada con la fecha original del pedido."""
     require_pharmacy_admin(current_user)
 
     order = (
         db.query(models.MarketplaceOrder)
         .filter(models.MarketplaceOrder.id == order_id)
+        .with_for_update()
         .first()
     )
 
     if not order:
         raise HTTPException(status_code=404, detail="Orden no encontrada")
 
+    was_paid = order.payment_status == "paid"
     if payload.payment_status is not None:
         order.payment_status = payload.payment_status
 
@@ -1556,6 +1531,7 @@ def update_order_by_pharmacy_admin(
             sync_wallet=False,
         )
 
+    newly_paid = not was_paid and order.payment_status == "paid"
     db.commit()
     db.refresh(order)
     if loyalty_result:
@@ -1571,13 +1547,10 @@ def update_order_by_pharmacy_admin(
             order.order_code,
         )
 
+    if newly_paid:
+        notify_pharmacy_purchase_confirmed(db, order)
+
     if status_changed and payload.status in {"approved", "admin_approved"}:
-        notify_customer_order(
-            db,
-            order,
-            "Pedido aprobado",
-            f"Tu pedido {order.order_code} fue aprobado por Farmacia Mayu.",
-        )
         safe_send_push_to_roles(
             db,
             {"pharmacy_logistics", "logistics"},
@@ -1682,23 +1655,11 @@ def update_order_by_pharmacy_logistics(
     db.commit()
     db.refresh(order)
 
-    status_notifications = {
-        "prepared": (
-            "Mayu pedido preparado",
-            f"Tu pedido {order.order_code} está preparado.",
-        ),
-        "delivered": (
-            "Mayu, pedido entregado",
-            f"Tu pedido {order.order_code} fue entregado.",
-        ),
-    }
-    if status_changed and payload.status in status_notifications:
-        subject, message = status_notifications[payload.status]
+    if status_changed and payload.status == "delivered":
         notify_customer_order(
-            db, order, subject, message,
-            marketplace_branding=True,
-            include_contact=payload.status == "delivered",
-            include_purchase_details=payload.status == "delivered",
+            db, order, "Mayu, pedido entregado",
+            f"Tu pedido {order.order_code} fue entregado.",
+            marketplace_branding=True, include_contact=True, include_purchase_details=True,
         )
 
     if payload.status == "shipped":

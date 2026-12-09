@@ -24,7 +24,7 @@ from auth import hash_password
 from marketing_contacts import upsert_marketing_contact
 from notification_service import (
     add_tracking_history,
-    notify_customer_order,
+    notify_pharmacy_purchase_confirmed,
     safe_send_push_to_roles,
 )
 from marketplace import (
@@ -521,6 +521,7 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
         discount_amount=discount_amount,
         total=total,
         currency=payment.currency,
+        created_at=payment.created_at,
         payment_method=payment_provider,
         payment_status="paid",
         status="paid",
@@ -586,13 +587,7 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
         "Pago confirmado y pedido recibido por Farmacia Mayu.",
         payment.user_id,
     )
-    notify_customer_order(
-        db,
-        order,
-        "Compra confirmada",
-        f"Tu pedido {order.order_code} fue recibido por Farmacia Mayu.",
-        include_summary=True,
-    )
+    notify_pharmacy_purchase_confirmed(db, order)
     safe_send_push_to_roles(
         db,
         {"pharmacy_admin", "admin", "superadmin"},
