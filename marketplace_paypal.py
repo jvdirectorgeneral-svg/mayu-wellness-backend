@@ -1215,7 +1215,7 @@ def capture_marketplace_payment(paypal_order_id: str, db: Session):
         .first()
     )
 
-    if not payment:
+    if not payment or payment.provider == "payphone":
         raise HTTPException(status_code=404, detail="Pago marketplace no encontrado")
 
     education_fulfillment = None

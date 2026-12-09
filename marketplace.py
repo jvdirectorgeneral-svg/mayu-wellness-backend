@@ -219,6 +219,7 @@ def check_inventory(db, lines, *, consume=False):
         else:
             pool_lines.append((Presentation(variant.pool_id, InventoryUnit(variant.pool.unit), variant.amount), quantity))
     totals = required_by_pool(pool_lines)
+    debits = []
     for pool_id, amount in sorted(totals.items()):
         q = db.query(models.MarketplaceStockPool).filter_by(id=pool_id)
         pool = (q.with_for_update() if consume else q).populate_existing().one()
@@ -226,6 +227,7 @@ def check_inventory(db, lines, *, consume=False):
             raise HTTPException(status_code=400, detail=f"Stock insuficiente: {pool.name}")
         if consume:
             pool.balance -= amount
+            debits.append({"kind": "pool", "id": pool.id, "amount": amount, "unit": pool.unit})
     for product_id, quantity in sorted(units.items()):
         q = db.query(models.MarketplaceProduct).filter_by(id=product_id)
         product = (q.with_for_update() if consume else q).populate_existing().one()
@@ -233,6 +235,8 @@ def check_inventory(db, lines, *, consume=False):
             raise HTTPException(status_code=400, detail=f"Stock insuficiente: {product.name}")
         if consume:
             product.stock -= quantity
+            debits.append({"kind": "product", "id": product.id, "amount": quantity, "unit": "unit"})
+    return debits
 
 
 class StockVariantInput(BaseModel):
