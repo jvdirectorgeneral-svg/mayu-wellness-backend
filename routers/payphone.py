@@ -1,4 +1,9 @@
 import os
+import secrets
+import math
+from pathlib import Path
+from urllib.parse import urlsplit
+import pharmacy_payment_window as window
 import time
 import json
 import html
@@ -7,8 +12,8 @@ from datetime import datetime, timezone
 from typing import Optional, Literal, List
 
 import requests
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, Depends, HTTPException, Form
+from fastapi.responses import RedirectResponse, HTMLResponse, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -841,34 +846,32 @@ def build_marketplace_payphone_payment(
         else f"Mayu Marketplace Farmacia - {len(items_data)} productos"
     )
 
-    # Keep the stock locks until the link and its reservation are saved.
-    # A failed link request leaves the uncommitted stock debit rolled back.
     reserved = clean_item_type == "pharmacy"
     inventory_debits = check_inventory(db, inventory_lines, consume=True) if reserved else []
-    payphone_data = create_payphone_link(
-        amount=total,
-        description=description,
-        client_transaction_id=client_transaction_id,
-        buyer_email=buyer_email,
-        buyer_name=buyer_name,
-        expire_hours=1 if reserved else 0,
-    )
-    if reserved and not payphone_data.get("link"):
-        db.rollback()
-        raise HTTPException(status_code=502, detail="PayPhone no devolvió un enlace de pago")
+    key = secrets.token_urlsafe(32) if reserved else None
+    if reserved:
+        # No PayPhone link exists until the customer explicitly starts payment.
+        payphone_headers()
+        if not PAYPHONE_STORE_ID:
+            raise HTTPException(503, "PayPhone no está disponible.")
+        payphone_data = None
+    else:
+        payphone_data = create_payphone_link(amount=total, description=description,
+            client_transaction_id=client_transaction_id, buyer_email=buyer_email, buyer_name=buyer_name)
 
     payment = models.MembershipPayment(
         user_id=user.id,
         order_id=None,
         amount=total,
         currency=payload.currency,
-        status="created",
+        status=window.WAITING if reserved else "created",
         provider="payphone",
         payment_type=f"marketplace_{clean_item_type}",
         payment_reference=client_transaction_id,
         payer_email=buyer_email,
         raw_payload=json.dumps({
             "payphone": payphone_data,
+            **({"checkout_window": {"key_hash": window.digest(key), "description": description}} if reserved else {}),
             "marketplace": {
                 "item_type": clean_item_type,
                 "inventory_reserved": reserved,
@@ -959,6 +962,7 @@ def build_marketplace_payphone_payment(
             ),
         )
 
+    public_link = f"{window.CHECKOUT_BASE}/{payment.id}#{key}" if reserved else payphone_data["link"]
     return {
         "message": (
             "Link PayPhone carrito educación creado"
@@ -980,8 +984,8 @@ def build_marketplace_payphone_payment(
         "buyer_email": buyer_email,
         "buyer_order_email": buyer_order_email,
         "pharmacy_alerts": pharmacy_alerts,
-        "payment_url": payphone_data.get("link"),
-        "payphone": payphone_data,
+        "payment_url": public_link,
+        "payphone": {"link": public_link} if reserved else payphone_data,
     }
 
 
@@ -1004,6 +1008,8 @@ def confirm_marketplace_payphone_payment(
         raise HTTPException(status_code=400, detail="Este pago no pertenece a Marketplace")
 
     payment = lock_payment(db, payment.id)
+    if window.expire_locked(db, payment, window.utcnow(), restore_pharmacy_reservation):
+        db.commit()
     ensure_not_declined(payment)
     if payment.status not in ["paid", "verified"]:
         raise HTTPException(
@@ -1241,7 +1247,7 @@ def list_pending_pharmacy_payphone_payments(
         .filter(
             models.MembershipPayment.provider == "payphone",
             models.MembershipPayment.payment_type == "marketplace_pharmacy",
-            models.MembershipPayment.status.in_(["created", "pending"]),
+            models.MembershipPayment.status.in_(["created", "pending", window.WAITING]),
         )
         .order_by(models.MembershipPayment.created_at.desc())
         .limit(100)
@@ -1256,6 +1262,7 @@ def list_pending_pharmacy_payphone_payments(
             "payment_id": payment.id,
             "client_transaction_id": payment.payment_reference or payment.paypal_order_id,
             "created_at": payment.created_at,
+            "awaiting_attempt": payment.status == window.WAITING,
             "amount": float(payment.amount or 0),
             "currency": payment.currency,
             "buyer_name": buyer.get("name"),
@@ -1264,7 +1271,12 @@ def list_pending_pharmacy_payphone_payments(
             "doctor_prescriber_identifier": marketplace.get("doctor_prescriber_identifier"),
             "items": marketplace.get("items") or [],
         })
-    return {"items": items, "total": len(items)}
+    rejected = db.query(models.MembershipPayment.paypal_order_id, models.MembershipPayment.created_at).filter_by(
+        provider="payphone", payment_type="marketplace_pharmacy", status=window.EXPIRED
+    ).order_by(models.MembershipPayment.created_at.desc()).limit(100).all()
+    return {"items": items, "total": len(items), "expired": [
+        {"reference": ref, "expired_at": (created + window.WINDOW).isoformat() + "Z"} for ref, created in rejected
+    ]}
 
 
 @router.delete("/marketplace/admin/test-orders")
@@ -1351,6 +1363,8 @@ def pharmacy_admin_payment(db, payment_id, current_user):
 
 
 def ensure_not_declined(payment):
+    if payment.status == window.EXPIRED:
+        raise HTTPException(409, window.EXPIRED_TEXT)
     if payment.status == "not_confirmed":
         raise HTTPException(status_code=409, detail="Este pago ya fue marcado como no confirmado.")
 
@@ -1408,13 +1422,13 @@ def admin_decline_pharmacy_payphone_payment(
     current_user: models.User = Depends(get_current_user),
 ):
     payment = pharmacy_admin_payment(db, payment_id, current_user)
-    if payment.status == "not_confirmed":
+    if payment.status in {"not_confirmed", window.EXPIRED}:
         return {"payment_status": payment.status, "already_declined": True, "inventory_released": False}
     refs = [ref for ref in {payment.paypal_order_id, payment.payment_reference} if ref]
     has_order = any(db.query(models.MarketplaceOrder.id).filter(
         models.MarketplaceOrder.raw_payment_payload.contains(json.dumps(ref))
     ).first() for ref in refs)
-    if payment.status not in {"created", "pending"} or payment.paid_at or payment.admin_verified or payment.order_id or has_order:
+    if payment.status not in {"created", "pending", window.WAITING} or payment.paid_at or payment.admin_verified or payment.order_id or has_order:
         raise HTTPException(409, "Solo se puede liberar un pago pendiente sin pedido confirmado.")
     original = get_original_payment_payload(payment)
     if not isinstance(original.get("marketplace"), dict):
@@ -1448,6 +1462,8 @@ def admin_confirm_pharmacy_payphone_payment(
     current_user: models.User = Depends(get_current_user),
 ):
     payment = pharmacy_admin_payment(db, payment_id, current_user)
+    if window.expire_locked(db, payment, window.utcnow(), restore_pharmacy_reservation):
+        db.commit()
     ensure_not_declined(payment)
     if payment.status not in {"paid", "verified"}:
         payment.status = "paid"
@@ -1540,7 +1556,10 @@ async def payphone_webhook(
 
     if payment.payment_type == "marketplace_pharmacy":
         payment = lock_payment(db, payment.id)
-        if payment.status == "not_confirmed":
+        if payment.status == window.WAITING:
+            # No PayPhone link exists until the explicit start has committed.
+            return {"success": True, "payment_status": payment.status}
+        if payment.status in {"not_confirmed", window.EXPIRED}:
             if is_payphone_paid(payload):
                 record_late_payment(db, payment, payload.get("transactionId"))
             return {"success": True, "payment_status": payment.status}
@@ -1611,10 +1630,12 @@ def payphone_response(
     if not payment:
         return RedirectResponse(f"{PAYPHONE_WEB_RETURN_URL}?payphone=not_found", status_code=302)
 
+    if payment.payment_type == "marketplace_pharmacy" and payment.status == window.WAITING:
+        return RedirectResponse(window.PUBLIC_MARKETPLACE, status_code=302)
     confirmation = confirm_payphone_button_transaction(id, clientTransactionId)
     if payment.payment_type == "marketplace_pharmacy":
         payment = lock_payment(db, payment.id)
-        if payment.status == "not_confirmed":
+        if payment.status in {"not_confirmed", window.EXPIRED}:
             late_approval = is_payphone_paid(confirmation)
             if late_approval:
                 record_late_payment(db, payment, confirmation.get("transactionId"))
@@ -1659,3 +1680,85 @@ def payphone_response(
         activate_membership_from_payment(db=db, payment=payment, payphone_payload=confirmation)
 
     return RedirectResponse(f"{PAYPHONE_WEB_RETURN_URL}?payphone=success", status_code=302)
+
+
+_CHECKOUT_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
+
+
+@router.get("/marketplace/reserva.js", include_in_schema=False)
+def pharmacy_reservation_script():
+    return Response((_CHECKOUT_TEMPLATES / "pharmacy_payphone_reservation.js").read_text(), media_type="application/javascript")
+
+
+@router.get("/marketplace/reservas/{payment_id}", response_class=HTMLResponse)
+def pharmacy_reservation_page(payment_id: int):
+    # No order information on GET. Link previews cannot start a payment.
+    return HTMLResponse((_CHECKOUT_TEMPLATES / "pharmacy_payphone_reservation.html").read_text())
+
+
+def gated_payment(db, payment_id, key):
+    p = lock_payment(db, payment_id)
+    if not p or p.provider != "payphone" or p.payment_type != "marketplace_pharmacy":
+        raise HTTPException(404, "Reserva no encontrada.")
+    checkout = window.check_key(p, key)
+    if window.expire_locked(db, p, window.utcnow(), restore_pharmacy_reservation):
+        db.commit()
+    return p, checkout
+
+
+@router.post("/marketplace/reservas/{payment_id}/estado")
+def pharmacy_reservation_status(payment_id: int, key: str = Form(..., max_length=100), db: Session = Depends(get_db)):
+    p, checkout = gated_payment(db, payment_id, key)
+    waiting = p.status == window.WAITING and not (p.paid_at or p.admin_verified or p.order_id)
+    started = p.status == "pending" and bool(checkout.get("attempted_at"))
+    if waiting:
+        title, msg = "Inicia tu pago", "Tienes 15 minutos desde que se creó la reserva para iniciar el pago. Si no lo inicias, los productos volverán al inventario."
+    elif started:
+        title, msg = "Pago iniciado", "Puedes continuar en PayPhone. Si ya pagaste, vuelve al Marketplace."
+    elif p.status == window.EXPIRED:
+        title, msg = "Orden rechazada", window.EXPIRED_TEXT
+    elif p.status in {"paid", "verified"}:
+        title, msg = "Pago aprobado", "Tu compra está confirmada. Revisa tu correo electrónico."
+    else:
+        title, msg = "Pago no confirmado", "Esta reserva ya no está disponible para pagar."
+    return {"title": title, "message": msg, "reference": p.paypal_order_id,
+            "amount": f"{p.amount:.2f}", "can_start": waiting or started, "started": started,
+            "remaining_seconds": max(0, math.ceil((p.created_at + window.WINDOW - window.utcnow()).total_seconds())) if waiting else None}
+
+
+@router.post("/marketplace/reservas/{payment_id}/iniciar")
+def start_pharmacy_reservation(payment_id: int, key: str = Form(..., max_length=100), db: Session = Depends(get_db)):
+    p, checkout = gated_payment(db, payment_id, key)
+    back = f"{window.CHECKOUT_BASE}/{payment_id}#{key}"
+    if p.paid_at or p.admin_verified or p.order_id:
+        return RedirectResponse(back, status_code=303)
+    if p.status == window.WAITING:
+        original = get_original_payment_payload(p)
+        buyer = original.get("buyer", {})
+        now = window.utcnow()
+        if window.expire_locked(db, p, now, restore_pharmacy_reservation):
+            db.commit()
+            return RedirectResponse(back, status_code=303)
+        try:
+            data = create_payphone_link(amount=p.amount, description=checkout["description"],
+                client_transaction_id=p.paypal_order_id, buyer_email=buyer.get("email"),
+                buyer_name=buyer.get("name"), expire_hours=1)
+            target = data.get("link") or ""
+            if urlsplit(target).scheme != "https" or not urlsplit(target).hostname:
+                raise HTTPException(502, "PayPhone no devolvió un enlace de pago.")
+        except (HTTPException, ValueError):
+            db.rollback()
+            return HTMLResponse('<html lang="es"><meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<h1>No se pudo abrir PayPhone</h1><p>No se ha entregado un enlace de pago.</p>'
+                f'<a href="{html.escape(back, quote=True)}">Volver a mi reserva</a></html>',status_code=503)
+        checkout["attempted_at"] = now.isoformat() + "Z"
+        original["checkout_window"] = checkout
+        original["payphone"] = data
+        p.raw_payload = json.dumps(original)
+        p.status = "pending"
+        db.commit()
+    elif p.status == "pending" and checkout.get("attempted_at"):
+        target = get_original_payment_payload(p)["payphone"]["link"]
+    else:
+        return RedirectResponse(back, status_code=303)
+    return RedirectResponse(target, status_code=303)

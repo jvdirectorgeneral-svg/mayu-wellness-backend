@@ -1,6 +1,9 @@
 from fastapi import FastAPI, Depends, Request
 from fastapi.responses import Response
 import json
+import asyncio
+import logging
+from time import monotonic
 from fastapi.middleware.cors import CORSMiddleware
 
 from database import engine, Base, SessionLocal
@@ -28,7 +31,8 @@ from marketing_uploads import router as marketing_uploads_router
 from marketplace import router as marketplace_router
 from education import router as education_router
 from education_orders import router as education_orders_router
-from routers.payphone import router as payphone_router
+from routers.payphone import router as payphone_router, restore_pharmacy_reservation
+from pharmacy_payment_window import sweep as sweep_pharmacy_reservations
 from marketplace_paypal import router as marketplace_paypal_router
 from pharmacy_loyalty import router as pharmacy_loyalty_router
 from doctor_prescribers import router as doctor_prescribers_router
@@ -44,6 +48,8 @@ Base.metadata.create_all(bind=engine)
 # marketing tables before CRM fields were added.
 with engine.begin() as connection:
     for statement in (
+        "CREATE INDEX IF NOT EXISTS ix_pharmacy_checkout_window ON membership_payments(created_at,id) "
+        "WHERE status IN ('awaiting_payphone_attempt','rejected_no_attempt')",
         "ALTER TABLE marketing_contacts ADD COLUMN IF NOT EXISTS city VARCHAR",
         "ALTER TABLE marketing_contacts ADD COLUMN IF NOT EXISTS birth_date TIMESTAMP",
         "ALTER TABLE marketing_contacts ADD COLUMN IF NOT EXISTS email_status VARCHAR NOT NULL DEFAULT 'unknown'",
@@ -88,6 +94,39 @@ app = FastAPI(
     title="Mayu Wellness API",
     version="1.0.0",
 )
+
+
+@app.on_event("startup")
+async def start_pharmacy_expiry():
+    stop = asyncio.Event()
+    app.state.pharmacy_sweep_ok = None
+
+    async def run():
+        while not stop.is_set():
+            try:
+                await asyncio.to_thread(sweep_pharmacy_reservations, restore_pharmacy_reservation)
+                app.state.pharmacy_sweep_ok = monotonic()
+            except Exception:
+                logging.getLogger(__name__).exception("Pharmacy reservation expiry will retry")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
+    app.state.pharmacy_expiry_stop = stop
+    app.state.pharmacy_expiry_task = asyncio.create_task(run())
+
+
+@app.get("/health/pharmacy-reservations")
+def pharmacy_reservations_health():
+    last = app.state.pharmacy_sweep_ok
+    active = last is not None and monotonic() - last < 60 and not app.state.pharmacy_expiry_task.done()
+    return {"worker_active": active, "timeout_minutes": 15}
+
+
+@app.on_event("shutdown")
+async def stop_pharmacy_expiry():
+    app.state.pharmacy_expiry_stop.set()
+    await app.state.pharmacy_expiry_task
 
 
 @app.on_event("startup")
@@ -227,6 +266,13 @@ async def security_headers(request: Request, call_next):
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
             "form-action https:; frame-src https:; frame-ancestors "
             "https://mayuwellnesclub.com https://www.mayuwellnesclub.com"
+        )
+    elif request.url.path.startswith("/payphone/marketplace/reserva"):
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
+            "form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'"
         )
     elif is_education_viewer:
         # The protected viewer is server-rendered and intentionally uses inline

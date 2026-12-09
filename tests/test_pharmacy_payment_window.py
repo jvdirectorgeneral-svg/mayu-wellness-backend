@@ -1,0 +1,128 @@
+import asyncio
+import json
+import os
+import unittest
+from contextlib import ExitStack
+from datetime import timedelta
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+from unittest.mock import patch
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+import models
+from database import Base
+from routers import payphone as api
+import pharmacy_payment_window as window
+
+
+class CheckoutWindowTests(unittest.TestCase):
+    def setUp(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        self.sessions = sessionmaker(bind=engine, autoflush=False)
+        Base.metadata.create_all(engine, tables=[c.__table__ for c in (
+            models.MarketplaceCategory, models.MarketplaceProduct, models.MarketplaceStockPool,
+            models.MarketplaceStockPresentation, models.MembershipPayment, models.MarketplaceOrder)])
+        self.db = self.sessions()
+        self.addCleanup(self.db.close)
+        self.db.add_all([
+            models.MarketplaceCategory(id=1, name="Aceites"),
+            models.MarketplaceCategory(id=2, name="Alimentos funcionales"),
+            models.MarketplaceProduct(id=1, name="Aceite de prueba", category_id=1, stock=0,price=2),
+            models.MarketplaceStockPool(id=1,name="Aceite",unit="ml",balance=100),
+            models.MarketplaceStockPresentation(product_id=1,pool_id=1,amount=10),
+            models.MarketplaceProduct(id=2,name="Producto de prueba",category_id=2,stock=7,price=3),
+        ])
+        self.db.commit()
+        self.user = SimpleNamespace(id=1,name="Demo",phone="000",email="demo@example.invalid",role="pharmacy_admin",is_active=True)
+        st = self.enterContext(ExitStack())
+        for name in ("send_pharmacy_order_received_email","send_pharmacy_payphone_request_alert","payphone_headers"):
+            st.enter_context(patch.object(api,name,return_value={}))
+        st.enter_context(patch.object(api,"resolve_marketplace_buyer_user",return_value=self.user))
+        st.enter_context(patch.object(api,"PAYPHONE_STORE_ID","fake"))
+        self.provider=st.enter_context(patch.object(api,"create_payphone_link",return_value={"link":"https://example.invalid/pay"}))
+        self.cart=api.build_marketplace_payphone_payment(api.PayphoneMarketplaceCartRequest(
+            items=[{"product_id":1,"quantity":2},{"product_id":2,"quantity":3}]),self.db)
+        self.id=self.cart["payment_id"]
+        self.p=self.db.get(models.MembershipPayment,self.id)
+        self.at=self.p.created_at
+        self.key=urlsplit(self.cart["payment_url"]).fragment
+        self.ref=self.cart["clientTransactionId"]
+
+    def balances(self):
+        self.db.expire_all()
+        return self.db.get(models.MarketplaceProduct,2).stock,self.db.get(models.MarketplaceStockPool,1).balance
+
+    def sweep(self,seconds):
+        return window.sweep(api.restore_pharmacy_reservation,sessions=self.sessions,now=self.at+timedelta(seconds=seconds))
+
+    def test_abandon_then_expire_once_without_browser_or_admin(self):
+        self.assertEqual(self.balances(), (4,80))
+        self.assertTrue(self.key)
+        self.provider.assert_not_called()
+        self.assertNotIn('example.invalid/pay',json.dumps(self.cart))
+        self.assertNotIn(self.key,self.p.raw_payload)
+        self.assertEqual(self.sweep(899),0)
+        self.assertEqual(self.sweep(900),1)
+        self.assertEqual(self.sweep(1800),0)
+        self.assertEqual(self.balances(),(7,100))
+        self.assertEqual(self.p.status,window.EXPIRED)
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(),0)
+        queue=api.list_pending_pharmacy_payphone_payments(self.db,self.user)
+        self.assertEqual(queue["items"],[])
+        self.assertEqual(queue["expired"][0]["reference"],self.ref)
+        self.assertEqual(api.pharmacy_reservation_status(self.id,self.key,self.db)["title"],"Orden rechazada")
+        with self.assertRaises(HTTPException):
+            api.admin_confirm_pharmacy_payphone_payment(self.id,self.db,self.user)
+        self.assertTrue(api.admin_decline_pharmacy_payphone_payment(self.id,self.db,self.user)["already_declined"])
+
+    def test_reading_is_not_an_attempt_and_keys_are_checked(self):
+        api.pharmacy_reservation_page(self.id)
+        with self.assertRaises(HTTPException): api.start_pharmacy_reservation(self.id,"bad",self.db)
+        self.assertTrue(api.pharmacy_reservation_status(self.id,self.key,self.db)["can_start"])
+        self.assertEqual(self.p.status,window.WAITING)
+        self.provider.assert_not_called()
+
+    def test_attempt_before_deadline_survives_worker_and_is_idempotent(self):
+        with patch.object(window,"utcnow",return_value=self.at+timedelta(seconds=899)):
+            for _ in range(2):
+                r=api.start_pharmacy_reservation(self.id,self.key,self.db)
+                self.assertEqual((r.status_code,r.headers["location"]),(303,"https://example.invalid/pay"))
+        self.assertEqual(self.provider.call_count,1)
+        self.assertEqual(self.sweep(3600),0)
+        self.assertEqual(self.balances(),(4,80))
+        self.assertTrue(api.pharmacy_reservation_status(self.id,self.key,self.db)["started"])
+
+    def test_click_at_deadline_before_worker_cannot_issue_link(self):
+        with patch.object(window,"utcnow",return_value=self.at+timedelta(minutes=15)):
+            r=api.start_pharmacy_reservation(self.id,self.key,self.db)
+        self.assertEqual(r.headers["location"],self.cart["payment_url"])
+        self.assertEqual(self.balances(),(7,100))
+        self.assertEqual(self.sweep(901),0)
+        self.provider.assert_not_called()
+
+    def test_provider_unavailable_no_link_delivered(self):
+        self.provider.side_effect=HTTPException(503)
+        self.assertEqual(api.start_pharmacy_reservation(self.id,self.key,self.db).status_code,503)
+        self.assertEqual(self.p.status,window.WAITING)
+        self.assertEqual(self.sweep(910),1)
+
+    def test_legacy_paid_and_manual_decline_are_not_released_by_worker(self):
+        for status in ("created","pending","paid","verified","not_confirmed"):
+            self.p.status=status
+            self.db.commit()
+            self.assertEqual(self.sweep(100000),0)
+            self.assertEqual(self.balances(),(4,80))
+
+    def test_callbacks_before_handoff_and_after_expiry(self):
+        event={"clientTransactionId":self.ref,"status":"pending"}
+        asyncio.run(api.payphone_webhook(event,self.db))
+        self.assertEqual(self.p.status,window.WAITING)
+        self.assertEqual(self.sweep(900),1)
+        asyncio.run(api.payphone_webhook(dict(event,status="approved"),self.db))
+        self.assertEqual(self.balances(),(7,100))
+        self.assertEqual(self.p.status,window.EXPIRED)
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(),0)
