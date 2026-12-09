@@ -36,6 +36,7 @@ from marketplace import (
     validate_doctor_prescriber_identifier,
     validate_member_discount_code,
 )
+from marketplace_email_style import marketplace_email
 from notification_service import (
     add_tracking_history,
     pharmacy_order_product_rows,
@@ -88,7 +89,7 @@ def send_pharmacy_payphone_request_alert(
     ]
     product_rows = pharmacy_order_product_rows(items)
     body = f"""
-    <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;color:#17201f">
+    <div style="max-width:680px;margin:auto;color:#17201f">
       {mayu_email_header("Nueva solicitud PayPhone · Farmacia")}
       <div style="padding:24px;border:1px solid #d9e4e1;border-top:0">
         <h2 style="margin-top:0">Tienes una compra reciente por verificar</h2>
@@ -114,7 +115,7 @@ def send_pharmacy_payphone_request_alert(
         recipient: safe_send_email(
             recipient,
             f"Compra PayPhone por verificar · {client_transaction_id}",
-            body,
+            marketplace_email(body),
         )
         for recipient in recipients
     }

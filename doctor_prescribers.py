@@ -46,6 +46,7 @@ from member_cards import (
     sign_manifest,
     zip_pkpass,
 )
+from marketplace_email_style import marketplace_email
 from notification_service import safe_send_email
 from marketing_contacts import upsert_marketing_contact
 import models
@@ -320,8 +321,8 @@ def build_doctor_recovery_email_message(doctor: models.DoctorPrescriber) -> str:
     qr_url = doctor_data.get("qr_image_url") or ""
     apple_url = doctor_data.get("apple_wallet_url") or ""
     google_url = doctor_data.get("google_wallet_url") or ""
-    return f"""
-    <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;padding:24px;color:#1d2525">
+    return marketplace_email(f"""
+    <div style="max-width:680px;margin:auto;padding:24px;color:#1d2525">
       <div style="text-align:center;background:#006054;padding:22px;border-radius:18px 18px 0 0">
         <img src="{MAYU_EMAIL_LOGO_URL}" alt="Mayu Salud Funcional" width="210"
           style="display:block;width:210px;max-width:80%;height:auto;margin:0 auto;border:0" />
@@ -344,7 +345,7 @@ def build_doctor_recovery_email_message(doctor: models.DoctorPrescriber) -> str:
       <p style="font-size:13px;color:#6b6b6b">Si todavía no tienes Wallet emitida, este enlace igualmente te permite recuperar tu código y QR.</p>
       </div>
     </div>
-    """
+    """)
 
 def copy_or_create_doctor_wallet_images(pass_dir: str):
     base_dir = os.path.dirname(os.path.abspath(__file__))

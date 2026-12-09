@@ -9,6 +9,7 @@ import resend
 from sqlalchemy.orm import Session
 
 import models
+from marketplace_email_style import FONT_STACK, marketplace_email
 from marketing import send_push_to_latest_user_token
 
 
@@ -207,7 +208,7 @@ def send_pharmacy_order_received_email(
         else "<p><strong>Modalidad:</strong> compra directa sin afiliaciones.</p>"
     )
     body = f"""
-    <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;color:#17201f">
+    <div style="max-width:680px;margin:auto;color:#17201f">
       {mayu_email_header("Compra recibida · Marketplace Mayu")}
       <div style="padding:24px;border:1px solid #d9e4e1;border-top:0">
         <h2 style="margin-top:0">Hemos recibido tu compra</h2>
@@ -232,7 +233,7 @@ def send_pharmacy_order_received_email(
     return safe_send_email(
         buyer_email.strip(),
         f"Recibimos tu compra · {client_transaction_id}",
-        body,
+        marketplace_email(body),
     )
 
 
@@ -267,7 +268,13 @@ def delivered_order_closing(order_code: str, customer_name: Optional[str] = None
         message = f"{name_parts[0]}, {message[0].lower()}{message[1:]}"
     return (
         marketplace_whatsapp_contact()
-        + f"<p>{html.escape(message)}</p>"
+        + f'''<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+                    style="width:100%;margin:20px 0 12px">
+                <tr><td bgcolor="#E1F2EF" style="background-color:#E1F2EF;color:#015850;
+                    border-left:4px solid #FFAC28;border-radius:8px;padding:16px 20px;
+                    font-family:{FONT_STACK};font-size:18px;line-height:1.5;font-weight:bold">
+                  <p style="margin:0">{html.escape(message)}</p>
+                </td></tr></table>'''
         + f'<p><a href="{PHARMACY_CATALOG_URL}" style="color:#006054;font-weight:bold">'
           'Ver el catálogo de Marketplace Mayu</a></p>'
     )
@@ -340,7 +347,7 @@ def notify_customer_order(
         """
 
     body = f"""
-    <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;padding:24px;color:#1d2525">
+    <div style="max-width:680px;margin:auto;padding:24px;color:#1d2525">
       {mayu_email_header(header_title)}
       <div style="padding:24px;border:1px solid #d8e6e2;border-top:0;border-radius:0 0 18px 18px">
       <p>Hola {html.escape(order.customer_name or "cliente Mayu")},</p>
@@ -354,6 +361,7 @@ def notify_customer_order(
       </div>
     </div>
     """
+    body = marketplace_email(body)
     idempotency_key = None
     if include_shipping:
         digest = sha256(f"{email}\n{body}".encode()).hexdigest()

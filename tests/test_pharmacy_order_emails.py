@@ -24,7 +24,7 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
             matches = [m for m in mail.DELIVERED_ORDER_MESSAGES if m in closing]
             self.assertEqual(len(matches), 1)
             message = matches[0]
-            personalized = f"<p>María-José, {message[0].lower()}{message[1:]}</p>"
+            personalized = f'<p style="margin:0">María-José, {message[0].lower()}{message[1:]}</p>'
             self.assertIn(personalized, mail.delivered_order_closing(code, "  María-José   Pérez "))
             used.update(matches)
         self.assertEqual(used, set(mail.DELIVERED_ORDER_MESSAGES))
@@ -32,7 +32,7 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
     def test_delivered_closing_with_blank_name_or_html_characters(self):
         for name in (None, "", "   "):
             self.assertEqual(mail.delivered_order_closing("demo", name), mail.delivered_order_closing("demo"))
-        self.assertIn("<p>Ana&lt;&amp;&gt;, ", mail.delivered_order_closing("demo", "Ana<&> Pérez"))
+        self.assertIn('<p style="margin:0">Ana&lt;&amp;&gt;, ', mail.delivered_order_closing("demo", "Ana<&> Pérez"))
 
     def test_whatsapp_card_and_logistics(self):
         engine = create_engine("sqlite://")
@@ -90,6 +90,10 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
         self.assertIn('GUIA-9', sent.call_args.args[2])
         self.assertIn(shipping.tracking_url, sent.call_args.args[2])
         for previous in (first[2], body, sent.call_args.args[2]):
+            self.assertTrue(previous.lstrip().startswith("<!doctype html>"))
+            self.assertIn("MontserratAlternates-Regular.woff2", previous)
+            self.assertIn("MontserratAlternates-Bold.woff2", previous)
+            self.assertNotIn('bgcolor="#E1F2EF"', previous)
             self.assertNotIn(mail.PHARMACY_CATALOG_URL, previous)
             self.assertFalse(any(message in previous for message in mail.DELIVERED_ORDER_MESSAGES))
             self.assertIn('Gracias por confiar en Mayu.', previous)
@@ -101,7 +105,10 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
         sent.assert_called_once()
         _, subject, delivered = sent.call_args.args
         self.assertEqual(subject, 'Mayu, pedido entregado')
-        self.assertEqual(sum(f"<p>Demo, {m[0].lower()}{m[1:]}</p>" in delivered
+        self.assertIn('bgcolor="#E1F2EF"', delivered)
+        self.assertIn("MontserratAlternates-Bold.woff2", delivered)
+        self.assertIn("Arial, Helvetica, sans-serif", delivered)
+        self.assertEqual(sum(f'<p style="margin:0">Demo, {m[0].lower()}{m[1:]}</p>' in delivered
                              for m in mail.DELIVERED_ORDER_MESSAGES), 1)
         self.assertNotIn('Gracias por confiar en Mayu', delivered)
         self.assertIn('href="https://mayuecuador.com/marketplacemayu/"', delivered)

@@ -5,6 +5,7 @@ import json
 import tempfile
 import base64
 import resend
+from marketplace_email_style import marketplace_email
 import requests
 from html import escape
 from email.utils import format_datetime
@@ -300,8 +301,8 @@ def safe_send_pharmacy_email(to_email: str, subject: str, message: str):
                 "from": from_email,
                 "to": [to_email],
                 "subject": subject,
-                "html": f"""
-                <div style="font-family:Arial,sans-serif;max-width:620px;margin:auto;padding:24px;color:#1d2525">
+                "html": marketplace_email(f"""
+                <div style="max-width:620px;margin:auto;padding:24px;color:#1d2525">
                     <div style="text-align:center;background:#006054;padding:22px;border-radius:18px 18px 0 0">
                       <img src="{logo_url}" alt="Mayu Salud Funcional" width="210"
                         style="display:block;width:210px;max-width:80%;height:auto;margin:0 auto;border:0" />
@@ -315,7 +316,7 @@ def safe_send_pharmacy_email(to_email: str, subject: str, message: str):
                     <p style="color:#00695C;">Equipo Mayu Magistral</p>
                     </div>
                 </div>
-                """,
+                """),
             }
         )
         return {"sent": True}

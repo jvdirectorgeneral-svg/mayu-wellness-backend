@@ -1,3 +1,5 @@
+from fastapi.responses import FileResponse
+from marketplace_email_style import EMAIL_FONT_DIR, marketplace_email
 from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
@@ -36,6 +38,14 @@ from doctor_prescribers import (
 )
 
 router = APIRouter(prefix="/marketplace", tags=["marketplace"])
+
+
+@router.get("/email-fonts/{filename}", response_class=FileResponse)
+def marketplace_email_font(filename: Literal["MontserratAlternates-Regular.woff2", "MontserratAlternates-Bold.woff2"]):
+    return FileResponse(
+        EMAIL_FONT_DIR / filename, media_type="font/woff2",
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=604800"},
+    )
 
 
 class CategoryCreate(BaseModel):
@@ -872,8 +882,8 @@ def sync_marketplace_doctor_wallet_after_commit(
     email_sent = safe_send_email(
         doctor.email,
         subject,
-        f"""
-        <div style="max-width:620px;margin:auto;font-family:Arial,sans-serif;color:#17201f">
+        marketplace_email(f"""
+        <div style="max-width:620px;margin:auto;color:#17201f">
           {mayu_email_header("Doctor Prescriptor Mayu")}
           <div style="padding:24px;border:1px solid #dce7e5;border-top:0;border-radius:0 0 18px 18px">
             <p>Hola <strong>{doctor.name}</strong>,</p>
@@ -884,7 +894,7 @@ def sync_marketplace_doctor_wallet_after_commit(
             <p>Tu tarjeta Wallet fue actualizada automáticamente.</p>
           </div>
         </div>
-        """,
+        """),
     )
     doctor_result["doctor_notification"] = {
         "email_sent": email_sent,
