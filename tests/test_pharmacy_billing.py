@@ -1,0 +1,68 @@
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from database import Base
+import models
+import marketplace
+import marketplace_paypal
+from routers import payphone
+from pharmacy_billing import FIELDS, pharmacy_amounts, validate_pharmacy_billing
+
+
+class PharmacyBillingTests(unittest.TestCase):
+    def test_cent_boundary_and_required_values(self):
+        empty = SimpleNamespace()
+        for total in (49.99, 50, pharmacy_amounts(55.56, 10)[1]):
+            validate_pharmacy_billing(total, empty)
+        self.assertEqual(pharmacy_amounts(55.57, 10), (5.56, 50.01))
+        complete = {**dict.fromkeys(FIELDS, "test"), "billing_email": "test@example.invalid"}
+        validate_pharmacy_billing(50.01, SimpleNamespace(**complete))
+        for key in FIELDS:
+            with self.subTest(key=key), self.assertRaises(HTTPException) as ctx:
+                validate_pharmacy_billing(50.01, SimpleNamespace(**{**complete, key: "  "}))
+            self.assertIn(FIELDS[key], ctx.exception.detail)
+
+    def test_creating_orders_checks_before_stock_or_payment(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine, tables=[cls.__table__ for cls in (
+            models.MarketplaceCategory, models.MarketplaceProduct, models.MarketplaceStockPool,
+            models.MarketplaceStockPresentation, models.MembershipPayment, models.MarketplaceOrder)])
+        with Session(engine) as db:
+            db.add(models.MarketplaceCategory(id=2, name="Alimentos funcionales"))
+            product = models.MarketplaceProduct(id=1, name="Prueba", price=50.01, stock=2, category_id=2)
+            db.add(product)
+            db.commit()
+            items = [dict(product_id=1, quantity=1)]
+            calls = [
+                (marketplace.create_marketplace_order,
+                 marketplace.MarketplaceOrderCreate(customer_name="Demo", customer_phone="099", items=items)),
+                (payphone.build_marketplace_payphone_payment, payphone.PayphoneMarketplaceCartRequest(items=items)),
+                (marketplace_paypal.create_marketplace_paypal_cart_order,
+                 marketplace_paypal.MarketplacePayPalCreateCartOrderRequest(items=items)),
+            ]
+            with patch.object(payphone,"create_payphone_link") as link, patch.object(marketplace_paypal,"get_token") as token:
+                for call, payload in calls:
+                    with self.subTest(handler=call.__name__), self.assertRaises(HTTPException) as ctx:
+                        call(payload,db)
+                    self.assertEqual(ctx.exception.status_code,422,(call.__name__, ctx.exception.detail))
+                link.assert_not_called()
+                token.assert_not_called()
+            self.assertEqual(db.get(models.MarketplaceProduct,1).stock,2)
+            for cls in (models.MembershipPayment, models.MarketplaceOrder):
+                self.assertEqual(db.query(cls).count(),0)
+
+    def test_confirmed_purchase_links_to_storefront(self):
+        response = payphone.pharmacy_purchase_complete("DEMO-123")
+        page = response.body.decode()
+        self.assertIn("DEMO-123",page)
+        self.assertIn('href="https://mayuecuador.com/marketplacemayu/">Seguir comprando',page)
+        self.assertIn("Revisa tu correo",page)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertNotIn("<script>",payphone.pharmacy_purchase_complete("<script>").body.decode())

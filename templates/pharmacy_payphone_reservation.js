@@ -14,7 +14,7 @@
      msg.textContent=data.message;
      document.querySelector('#ref').textContent='Referencia '+data.reference+' · '+data.amount+' USD';
      form.hidden=!data.can_start;
-     form.querySelector('button').textContent=data.started?'Continuar en PayPhone':'Iniciar pago en PayPhone';
+     form.querySelector('button').textContent=data.started?'Continuar con el pago':'Pagar con tarjeta de crédito o débito';
      if(data.remaining_seconds != null) timer=setTimeout(status, Math.max(500, data.remaining_seconds*1000+250));
    } catch (_) { form.hidden=true;msg.textContent='No se pudo consultar la reserva. Reintentando…';timer=setTimeout(status,5000); }
  }

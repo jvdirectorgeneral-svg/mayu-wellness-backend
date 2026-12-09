@@ -11,6 +11,7 @@ import string
 import uuid
 
 import resend
+from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
@@ -88,6 +89,13 @@ class MarketplacePayPalCreateOrderRequest(BaseModel):
     buyer_name: Optional[str] = None
     buyer_phone: Optional[str] = None
     buyer_email: Optional[str] = None
+
+
+    billing_name: Optional[str] = None
+    billing_identification: Optional[str] = None
+    billing_email: Optional[str] = None
+    billing_phone: Optional[str] = None
+    billing_address: Optional[str] = None
 
 
 class MarketplaceCartItemCreate(BaseModel):
@@ -892,6 +900,8 @@ def create_marketplace_paypal_order(
         )
 
     total = round(item["price"] * payload.quantity, 2)
+    if item["source"] == "pharmacy":
+        validate_pharmacy_billing(total, payload)
     token = get_token()
 
     paypal_body = {
@@ -936,6 +946,8 @@ def create_marketplace_paypal_order(
                 "unit_price": item["price"],
                 "total": total,
             },
+            "billing": {key: getattr(payload, f"billing_{key}") for key in
+                        ("name", "identification", "email", "phone", "address")},
             "buyer": {
                 "user_id": payment_user_id,
                 "name": buyer_name,
@@ -973,7 +985,7 @@ def create_marketplace_paypal_order(
     }
 
 
-@router.post("/create-cart-order")
+@router.post("/create-cart-order", description=BILLING_RULE)
 def create_marketplace_paypal_cart_order(
     payload: MarketplacePayPalCreateCartOrderRequest,
     db: Session = Depends(get_db),
@@ -985,27 +997,6 @@ def create_marketplace_paypal_cart_order(
 
     if not payload.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío")
-
-    user = resolve_marketplace_buyer_user(
-        db,
-        payload.user_id,
-        payload.buyer_name,
-        payload.buyer_phone,
-        payload.buyer_email,
-    )
-
-    buyer_name = (payload.buyer_name or user.name or "").strip()
-    buyer_phone = (payload.buyer_phone or user.phone or "").strip()
-    buyer_email = (payload.buyer_email or user.email or "").strip()
-
-    if not buyer_name:
-        raise HTTPException(status_code=400, detail="El nombre es obligatorio")
-
-    if not buyer_phone:
-        raise HTTPException(status_code=400, detail="El teléfono es obligatorio")
-
-    if clean_item_type == "education" and not buyer_email:
-        raise HTTPException(status_code=400, detail="El email es obligatorio para compras de Mayu Educación")
 
     subtotal = 0.0
     items_data = []
@@ -1081,9 +1072,33 @@ def create_marketplace_paypal_cart_order(
     if discount_info:
         discount_code = discount_info["discount_code"]
         discount_percent = discount_info["discount_percent"]
-        discount_amount = round(subtotal * (discount_percent / 100), 2)
 
-    total = round(subtotal - discount_amount, 2)
+    if clean_item_type == "pharmacy":
+        discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
+        validate_pharmacy_billing(total, payload)
+    else:
+        total = subtotal
+
+    user = resolve_marketplace_buyer_user(
+        db,
+        payload.user_id,
+        payload.buyer_name,
+        payload.buyer_phone,
+        payload.buyer_email,
+    )
+
+    buyer_name = (payload.buyer_name or user.name or "").strip()
+    buyer_phone = (payload.buyer_phone or user.phone or "").strip()
+    buyer_email = (payload.buyer_email or user.email or "").strip()
+
+    if not buyer_name:
+        raise HTTPException(status_code=400, detail="El nombre es obligatorio")
+
+    if not buyer_phone:
+        raise HTTPException(status_code=400, detail="El teléfono es obligatorio")
+
+    if clean_item_type == "education" and not buyer_email:
+        raise HTTPException(status_code=400, detail="El email es obligatorio para compras de Mayu Educación")
 
     if total <= 0:
         raise HTTPException(status_code=400, detail="El total debe ser mayor a cero")

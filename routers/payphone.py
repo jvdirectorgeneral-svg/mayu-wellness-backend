@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Optional, Literal, List
 
 import requests
+from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException, Form
 from fastapi.responses import RedirectResponse, HTMLResponse, Response
 from pydantic import BaseModel
@@ -733,27 +734,6 @@ def build_marketplace_payphone_payment(
     if not payload.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío")
 
-    user = resolve_marketplace_buyer_user(
-        db,
-        payload.user_id,
-        payload.buyer_name,
-        payload.buyer_phone,
-        payload.buyer_email,
-    )
-
-    buyer_name = (payload.buyer_name or user.name or "").strip()
-    buyer_phone = (payload.buyer_phone or user.phone or "").strip()
-    buyer_email = (payload.buyer_email or user.email or "").strip()
-
-    if not buyer_name:
-        raise HTTPException(status_code=400, detail="El nombre es obligatorio")
-
-    if not buyer_phone:
-        raise HTTPException(status_code=400, detail="El teléfono es obligatorio")
-
-    if clean_item_type == "education" and not buyer_email:
-        raise HTTPException(status_code=400, detail="El email es obligatorio para compras de Mayu Educación")
-
     subtotal = 0.0
     items_data = []
     inventory_lines = []
@@ -832,9 +812,33 @@ def build_marketplace_payphone_payment(
     if discount_info:
         discount_code = discount_info["discount_code"]
         discount_percent = discount_info["discount_percent"]
-        discount_amount = round(subtotal * (discount_percent / 100), 2)
 
-    total = round(subtotal - discount_amount, 2)
+    if clean_item_type == "pharmacy":
+        discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
+        validate_pharmacy_billing(total, payload)
+    else:
+        total = subtotal
+
+    user = resolve_marketplace_buyer_user(
+        db,
+        payload.user_id,
+        payload.buyer_name,
+        payload.buyer_phone,
+        payload.buyer_email,
+    )
+
+    buyer_name = (payload.buyer_name or user.name or "").strip()
+    buyer_phone = (payload.buyer_phone or user.phone or "").strip()
+    buyer_email = (payload.buyer_email or user.email or "").strip()
+
+    if not buyer_name:
+        raise HTTPException(status_code=400, detail="El nombre es obligatorio")
+
+    if not buyer_phone:
+        raise HTTPException(status_code=400, detail="El teléfono es obligatorio")
+
+    if clean_item_type == "education" and not buyer_email:
+        raise HTTPException(status_code=400, detail="El email es obligatorio para compras de Mayu Educación")
 
     if total <= 0:
         raise HTTPException(status_code=400, detail="El total debe ser mayor a cero")
@@ -1220,7 +1224,7 @@ def create_membership_initial_payment(
     }
 
 
-@router.post("/marketplace/create-cart-order")
+@router.post("/marketplace/create-cart-order", description=BILLING_RULE)
 def create_marketplace_payphone_cart_order(
     payload: PayphoneMarketplaceCartRequest,
     db: Session = Depends(get_db),
@@ -1609,6 +1613,14 @@ async def payphone_webhook(
     }
 
 
+def pharmacy_purchase_complete(order_code=None):
+    # This response is only returned after a server-side payment confirmation.
+    order_line = f"Pedido <strong>{html.escape(str(order_code))}</strong>." if order_code else ""
+    return HTMLResponse((_CHECKOUT_TEMPLATES / "pharmacy_purchase_complete.html").read_text()
+                        .replace("{{order}}", order_line).replace("{{catalog}}", window.PUBLIC_MARKETPLACE),
+                        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
 @router.get("/response")
 def payphone_response(
     id: Optional[int] = None,
@@ -1642,7 +1654,7 @@ def payphone_response(
             result = "review" if late_approval else "failed"
             return RedirectResponse(f"{PAYPHONE_WEB_RETURN_URL}?payphone={result}", status_code=302)
         if not is_payphone_paid(confirmation) and (payment.paid_at or payment.status in {"paid", "verified"}):
-            return RedirectResponse(f"{PAYPHONE_WEB_RETURN_URL}?payphone=success", status_code=302)
+            return pharmacy_purchase_complete()
 
     if not is_payphone_paid(confirmation):
         previous_payload = payment.raw_payload
@@ -1668,7 +1680,7 @@ def payphone_response(
     db.commit()
 
     if payment.payment_type in {"marketplace_pharmacy", "marketplace_education"}:
-        confirm_marketplace_payphone_payment(
+        fulfilled = confirm_marketplace_payphone_payment(
             PayphoneConfirmRequest(
                 id=id,
                 clientTransactionId=clientTransactionId,
@@ -1676,6 +1688,8 @@ def payphone_response(
             ),
             db,
         )
+        if payment.payment_type == "marketplace_pharmacy":
+            return pharmacy_purchase_complete((fulfilled.get("pharmacy_fulfillment") or {}).get("marketplace_order_code"))
     else:
         activate_membership_from_payment(db=db, payment=payment, payphone_payload=confirmation)
 
@@ -1714,7 +1728,7 @@ def pharmacy_reservation_status(payment_id: int, key: str = Form(..., max_length
     if waiting:
         title, msg = "Inicia tu pago", "Tienes 15 minutos desde que se creó la reserva para iniciar el pago. Si no lo inicias, los productos volverán al inventario."
     elif started:
-        title, msg = "Pago iniciado", "Puedes continuar en PayPhone. Si ya pagaste, vuelve al Marketplace."
+        title, msg = "Pago iniciado", "Puedes continuar con el pago con tarjeta. Si ya pagaste, vuelve al Marketplace."
     elif p.status == window.EXPIRED:
         title, msg = "Orden rechazada", window.EXPIRED_TEXT
     elif p.status in {"paid", "verified"}:

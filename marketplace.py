@@ -1,3 +1,4 @@
+from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -1281,7 +1282,7 @@ def delete_product(
     }
 
 
-@router.post("/orders")
+@router.post("/orders", description=BILLING_RULE)
 def create_marketplace_order(
     payload: MarketplaceOrderCreate,
     db: Session = Depends(get_db),
@@ -1326,7 +1327,6 @@ def create_marketplace_order(
             }
         )
 
-    check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
     discount_info = validate_member_discount_code(db, payload.discount_code)
     doctor_info = validate_doctor_prescriber_identifier(
         db,
@@ -1341,10 +1341,11 @@ def create_marketplace_order(
     if discount_info:
         discount_code = discount_info["discount_code"]
         discount_percent = discount_info["discount_percent"]
-        discount_amount = round(subtotal * (discount_percent / 100), 2)
         user_id = discount_info["user"].id
 
-    total = round(subtotal - discount_amount, 2)
+    discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
+    validate_pharmacy_billing(total, payload)
+    check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
 
     order = models.MarketplaceOrder(
         order_code=generate_order_code(),
