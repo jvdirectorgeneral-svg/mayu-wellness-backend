@@ -34,6 +34,14 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
             self.assertEqual(mail.delivered_order_closing("demo", name), mail.delivered_order_closing("demo"))
         self.assertIn('<p style="margin:0">Ana&lt;&amp;&gt;, ', mail.delivered_order_closing("demo", "Ana<&> Pérez"))
 
+    def test_shipment_notes_include_notice_once_and_keep_extra_notes(self):
+        for raw in (None, "", "Pedido preparado por logística", mail.SHIPPING_CALL_NOTICE):
+            self.assertEqual(mail.shipment_notes(raw), mail.SHIPPING_CALL_NOTICE)
+        extra = "Entregar por la puerta lateral"
+        composed = mail.shipment_notes(extra)
+        self.assertEqual(composed, mail.SHIPPING_CALL_NOTICE + "\n" + extra)
+        self.assertEqual(mail.shipment_notes(composed), composed)
+
     def test_whatsapp_card_and_logistics(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
@@ -87,6 +95,8 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
         for _ in range(2):
             market.update_order_by_pharmacy_logistics(order.id, shipping, db, stockroom)
         sent.assert_called_once()
+        self.assertEqual(sent.call_args.args[2].count(mail.SHIPPING_CALL_NOTICE), 1)
+        self.assertEqual(order.shipping_notes, mail.SHIPPING_CALL_NOTICE)
         self.assertIn('GUIA-9', sent.call_args.args[2])
         self.assertIn(shipping.tracking_url, sent.call_args.args[2])
         for previous in (first[2], body, sent.call_args.args[2]):
@@ -101,9 +111,11 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
         sent.reset_mock()
         for _ in range(2):
             market.update_order_by_pharmacy_logistics(order.id,
-                market.MarketplaceOrderLogisticsUpdate(status='delivered'), db, stockroom)
+                market.MarketplaceOrderLogisticsUpdate(status='delivered', shipping_notes='Pedido entregado'), db, stockroom)
         sent.assert_called_once()
         _, subject, delivered = sent.call_args.args
+        self.assertEqual(order.shipping_notes, mail.SHIPPING_CALL_NOTICE)
+        self.assertNotIn(mail.SHIPPING_CALL_NOTICE, delivered)
         self.assertEqual(subject, 'Mayu, pedido entregado')
         self.assertIn('bgcolor="#E1F2EF"', delivered)
         self.assertIn("MontserratAlternates-Bold.woff2", delivered)

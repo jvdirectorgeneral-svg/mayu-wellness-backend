@@ -19,6 +19,8 @@ from dependencies import get_current_user
 import models
 from marketing_contacts import upsert_marketing_contact
 from notification_service import (
+    SHIPPING_CALL_NOTICE,
+    shipment_notes,
     add_tracking_history,
     mayu_email_header,
     notify_customer_order,
@@ -1462,6 +1464,7 @@ def get_admin_orders(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Lista los pedidos y la nota de envío de Servientrega que se muestra al registrar la guía."""
     require_pharmacy_admin_or_logistics(current_user)
 
     orders = (
@@ -1470,7 +1473,7 @@ def get_admin_orders(
         .all()
     )
 
-    return {"items": [order_to_dict(o) for o in orders]}
+    return {"items": [order_to_dict(o) for o in orders], "shipping_call_notice": SHIPPING_CALL_NOTICE}
 
 
 @router.put("/admin/orders/{order_id}/admin")
@@ -1626,6 +1629,8 @@ def update_order_by_pharmacy_logistics(
         payload.carrier = carrier
         payload.tracking_number = number
         payload.tracking_url = url
+        notes = payload.shipping_notes if payload.shipping_notes is not None else order.shipping_notes
+        payload.shipping_notes = shipment_notes(notes)
 
     status_changed = False
     if payload.status is not None:
@@ -1651,7 +1656,10 @@ def update_order_by_pharmacy_logistics(
     if payload.tracking_url is not None:
         order.tracking_url = payload.tracking_url
 
-    if payload.shipping_notes is not None:
+    # The delivery marker belongs in history; do not overwrite the saved shipment note.
+    if payload.shipping_notes is not None and not (
+        payload.status == "delivered" and payload.shipping_notes == "Pedido entregado"
+    ):
         order.shipping_notes = payload.shipping_notes
 
     if status_changed:

@@ -249,6 +249,19 @@ def marketplace_whatsapp_contact() -> str:
     """
 
 
+SHIPPING_CALL_NOTICE = (
+    "Su pedido ha sido enviado. Servientrega le llamará a su celular para coordinar la entrega. "
+    "Por favor, esté pendiente de las llamadas."
+)
+
+
+def shipment_notes(notes: Optional[str]) -> str:
+    extra = (notes or "").replace(SHIPPING_CALL_NOTICE, "").strip()
+    if extra in {"Pedido preparado por logística", "Pedido aprobado por farmacia", "Despachado por logística"}:
+        extra = ""
+    return SHIPPING_CALL_NOTICE + ("\n" + extra if extra else "")
+
+
 PHARMACY_CATALOG_URL = "https://mayuecuador.com/marketplacemayu/"
 DELIVERED_ORDER_MESSAGES = (
     "Tu salud se construye cada día. Gracias por permitirnos acompañarte en este camino.",
@@ -341,6 +354,7 @@ def notify_customer_order(
     if include_shipping:
         header_title = "Marketplace Mayu"
         closing = f"""
+        <p><strong>Nota de envío</strong><br>{SHIPPING_CALL_NOTICE}</p>
         <p>Una vez generada la guía, la entrega toma entre 24 y 48 horas laborables, según la dirección de entrega.</p>
         {marketplace_whatsapp_contact()}
         <p>Gracias por confiar en Mayu.</p>
