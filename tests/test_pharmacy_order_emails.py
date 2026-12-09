@@ -14,6 +14,18 @@ from routers import payphone
 
 
 class PharmacyOrderEmailsTest(unittest.TestCase):
+    def test_delivered_message_varies_by_order_and_is_stable_on_resend(self):
+        self.assertEqual(len(set(mail.DELIVERED_ORDER_MESSAGES)), 5)
+        used = set()
+        for n in range(100):
+            code = f"MP-MAYU-EXAMPLE-{n}"
+            closing = mail.delivered_order_closing(code)
+            self.assertEqual(closing, mail.delivered_order_closing(code))
+            matches = [m for m in mail.DELIVERED_ORDER_MESSAGES if m in closing]
+            self.assertEqual(len(matches), 1)
+            used.update(matches)
+        self.assertEqual(used, set(mail.DELIVERED_ORDER_MESSAGES))
+
     def test_whatsapp_card_and_logistics(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
@@ -69,3 +81,20 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
         sent.assert_called_once()
         self.assertIn('GUIA-9', sent.call_args.args[2])
         self.assertIn(shipping.tracking_url, sent.call_args.args[2])
+        for previous in (first[2], body, sent.call_args.args[2]):
+            self.assertNotIn(mail.PHARMACY_CATALOG_URL, previous)
+            self.assertFalse(any(message in previous for message in mail.DELIVERED_ORDER_MESSAGES))
+            self.assertIn('Gracias por confiar en Mayu.', previous)
+
+        sent.reset_mock()
+        for _ in range(2):
+            market.update_order_by_pharmacy_logistics(order.id,
+                market.MarketplaceOrderLogisticsUpdate(status='delivered'), db, stockroom)
+        sent.assert_called_once()
+        _, subject, delivered = sent.call_args.args
+        self.assertEqual(subject, 'Mayu, pedido entregado')
+        self.assertEqual(sum(message in delivered for message in mail.DELIVERED_ORDER_MESSAGES), 1)
+        self.assertNotIn('Gracias por confiar en Mayu', delivered)
+        self.assertIn('href="https://mayuecuador.com/marketplacemayu/"', delivered)
+        self.assertIn('href="https://wa.me/593960245139"', delivered)
+        self.assertIn('Total: $12.00', delivered)

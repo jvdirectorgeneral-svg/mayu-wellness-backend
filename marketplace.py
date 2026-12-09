@@ -1580,6 +1580,7 @@ def update_order_by_pharmacy_logistics(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Al marcar el pedido como entregado se envía al cliente el detalle de su compra y un enlace al catálogo de Marketplace Mayu."""
     require_pharmacy_logistics(current_user)
 
     order = (
@@ -1659,7 +1660,7 @@ def update_order_by_pharmacy_logistics(
         notify_customer_order(
             db, order, "Mayu, pedido entregado",
             f"Tu pedido {order.order_code} fue entregado.",
-            marketplace_branding=True, include_contact=True, include_purchase_details=True,
+            include_delivery=True,
         )
 
     if payload.status == "shipped":

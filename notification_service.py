@@ -248,6 +248,28 @@ def marketplace_whatsapp_contact() -> str:
     """
 
 
+PHARMACY_CATALOG_URL = "https://mayuecuador.com/marketplacemayu/"
+DELIVERED_ORDER_MESSAGES = (
+    "Tu salud se construye cada día. Gracias por permitirnos acompañarte en este camino.",
+    "Reconectar con la naturaleza es reconectar con tu salud. Gracias por elegir MAYU.",
+    "Cada decisión consciente es una oportunidad para transformar tu bienestar.",
+    "Aprender a cuidar tu salud es una de las mejores inversiones de tu vida.",
+    "Más que productos, compartimos contigo una forma consciente y natural de vivir.",
+)
+
+
+def delivered_order_closing(order_code: str) -> str:
+    # Vary the message between orders and keep it stable if the same email is resent.
+    digest = sha256(order_code.encode("utf-8")).digest()
+    message = DELIVERED_ORDER_MESSAGES[int.from_bytes(digest, "big") % len(DELIVERED_ORDER_MESSAGES)]
+    return (
+        marketplace_whatsapp_contact()
+        + f"<p>{html.escape(message)}</p>"
+        + f'<p><a href="{PHARMACY_CATALOG_URL}" style="color:#006054;font-weight:bold">'
+          'Ver el catálogo de Marketplace Mayu</a></p>'
+    )
+
+
 def notify_customer_order(
     db: Session,
     order: models.MarketplaceOrder,
@@ -256,9 +278,7 @@ def notify_customer_order(
     include_summary: bool = False,
     *,
     include_shipping: bool = False,
-    marketplace_branding: bool = False,
-    include_contact: bool = False,
-    include_purchase_details: bool = False,
+    include_delivery: bool = False,
 ) -> bool:
     email = order.customer_email or order.billing_email
     detail = ""
@@ -266,11 +286,11 @@ def notify_customer_order(
     order_date = ""
     doctor_notice = ""
     closing = (
-        "<p>Gracias por confiar en Mayu.</p>"
-        if marketplace_branding
+        delivered_order_closing(order.order_code)
+        if include_delivery
         else "<p>Gracias por confiar en Mayu Wellness Club.</p>"
     )
-    header_title = "Marketplace Mayu" if marketplace_branding else "Farmacia Mayu"
+    header_title = "Marketplace Mayu" if include_delivery else "Farmacia Mayu"
     if include_summary:
         header_title = "Marketplace Mayu"
         shipping_notice = (
@@ -288,7 +308,7 @@ def notify_customer_order(
               <p style="margin:0"><strong>Pago administrativo:</strong> mensual, cada día 21.</p>
             </div>
             """
-    if include_summary or include_purchase_details:
+    if include_summary or include_delivery:
         detail = f"""
         <table style="width:100%;border-collapse:collapse">
           <thead><tr><th>Producto</th><th>Cant.</th><th>Precio</th><th>Total</th></tr></thead>
@@ -315,9 +335,6 @@ def notify_customer_order(
         {marketplace_whatsapp_contact()}
         <p>Gracias por confiar en Mayu.</p>
         """
-
-    if include_contact:
-        closing = marketplace_whatsapp_contact() + closing
 
     body = f"""
     <div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;padding:24px;color:#1d2525">
