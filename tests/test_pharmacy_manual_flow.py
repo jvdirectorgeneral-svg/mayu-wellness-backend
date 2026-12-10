@@ -54,6 +54,27 @@ class ManualPayments(unittest.TestCase):
     def stock(self):
         return self.db.get(models.MarketplaceProduct,1).stock
 
+    def test_test_order_cancellation_never_credits_new_physical_inventory(self):
+        from sqlalchemy import text
+        from pharmacy_stock_catalog import reconcile
+        from pharmacy_stock_launch import initialize_real_inventory
+        db=self.db
+        order_id=self.wa()
+        product=db.get(models.MarketplaceProduct,1)
+        product.presentation='60 cáp'
+        db.execute(text("CREATE TABLE app_cleanup_log (cleanup_key VARCHAR PRIMARY KEY, details TEXT)"))
+        reconcile(db);db.commit()
+        initialize_real_inventory(db);db.commit()
+        pool=product.stock_presentation.pool
+        self.assertEqual(pool.balance,0)
+        self.act(order_id,'cancelled')
+        self.assertEqual(pool.balance,0)
+        market.set_stock_balance(pool.id,market.StockBalanceInput(balance=180),db,self.admin)
+        live=self.wa()
+        self.assertEqual(pool.balance,60)
+        self.act(live,'cancelled')
+        self.assertEqual(pool.balance,180)
+
     def test_whatsapp_manual_cancellation_and_ownership(self):
         i=self.wa()
         self.assertEqual(market.get_marketplace_order(i,self.db,self.buyer)["payment_status"],"pending")

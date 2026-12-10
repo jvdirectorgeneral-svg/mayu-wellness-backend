@@ -61,6 +61,16 @@ class CheckoutWindowTests(unittest.TestCase):
     def sweep(self,seconds):
         return window.sweep(api.restore_pharmacy_reservation,sessions=self.sessions,now=self.at+timedelta(seconds=seconds))
 
+    def test_expired_test_reservation_adds_nothing_after_launch(self):
+        from sqlalchemy import text
+        from pharmacy_stock_launch import initialize_real_inventory
+        self.db.execute(text("CREATE TABLE app_cleanup_log (cleanup_key VARCHAR PRIMARY KEY, details TEXT)"))
+        initialize_real_inventory(self.db); self.db.commit()
+        self.assertEqual(self.sweep(900),1)
+        self.assertEqual(self.balances(),(0,0))
+        self.db.refresh(self.p)
+        self.assertFalse(json.loads(self.p.raw_payload)["pharmacy_expiry"]["inventory_released"])
+
     def test_abandon_then_expire_once_without_browser_or_admin(self):
         self.assertEqual(self.balances(), (4,80))
         self.assertTrue(self.key)

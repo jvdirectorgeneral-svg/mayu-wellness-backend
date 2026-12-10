@@ -3,6 +3,7 @@ from fastapi.responses import Response
 import json
 import asyncio
 import logging
+import os
 from time import monotonic
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -100,6 +101,11 @@ with engine.begin() as connection:
 from pharmacy_stock_catalog import reconcile as reconcile_stock_catalog
 with SessionLocal.begin() as db:
     reconcile_stock_catalog(db)
+    # Authorized one-time opening count for this exact Ecuador storefront.
+    # The transactional backup also prevents any retry from resetting real entries.
+    if os.getenv("RENDER_EXTERNAL_HOSTNAME") == "mayu-wellness-backend-v1.onrender.com":
+        from pharmacy_stock_launch import initialize_real_inventory
+        initialize_real_inventory(db)
 
 app = FastAPI(
     title="Mayu Wellness API",
