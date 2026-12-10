@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session, selectinload
 from pydantic import BaseModel
 from pydantic import StrictInt
 from pharmacy_checkout_privacy import checkout_consent
+from pharmacy_stock_launch import was_test, stock_operation_lock
 from inventory_quantities import InventoryUnit
 from pharmacy_stock_catalog import admin_inventory, catalog_lock, family, reconcile, uses_legacy
 from typing import Annotated, Literal, Optional, List
@@ -235,6 +236,8 @@ def check_inventory(db, lines, *, consume=False):
     """Validate the whole basket (including repeated IDs and mixed sizes)."""
     from collections import Counter
 
+    if consume:
+        stock_operation_lock(db)
     quantities = Counter()
     for product, quantity in lines:
         if type(quantity) is not int or quantity <= 0:
@@ -1134,7 +1137,7 @@ def get_public_products(
     return {"items": [product_to_dict(p, include_suggested_dose=False) for p in products]}
 
 
-@router.get("/admin/products", description="Inventario general por producto. Los saldos anteriores se conservan hasta confirmar el conteo físico.")
+@router.get("/admin/products", description="Inventario general por producto. Saldo físico en cápsulas, gramos o ml por producto. Las pruebas anteriores al inventario real no reponen existencias.")
 def get_admin_products(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -1535,8 +1538,11 @@ def reverse_pharmacy_order(db, order, payload, actor):
         if target == "returned" and (not dispatched or payload.restock_return is None):
             raise HTTPException(409,"La devolución requiere despacho previo y decisión sobre la mercancía recibida.")
         restock = target == "cancelled" or payload.restock_return is True
+        raw = json.loads(order.raw_payment_payload or "{}") if restock else {}
+        if restock and was_test(db, order_id=order.id, payment_id=raw.get("membership_payment_id")):
+            restock = False
+            name += " · Pedido de prueba anterior al inventario real."
         if restock:
-            raw = json.loads(order.raw_payment_payload or "{}")
             ledger = raw.get("marketplace", {})
             if not ledger.get("inventory_debits"):
                 # For old orders, never guess a changed shared presentation.

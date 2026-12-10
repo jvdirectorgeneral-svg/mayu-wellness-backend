@@ -31,6 +31,7 @@ from marketplace_paypal import (
     resolve_marketplace_buyer_user,
 )
 from pharmacy_loyalty import sync_marketplace_loyalty_wallet_after_commit
+from pharmacy_stock_launch import was_test
 from pharmacy_stock_release import restore_pharmacy_reservation
 from marketplace import (
     check_inventory,
@@ -1336,7 +1337,7 @@ def admin_decline_pharmacy_payphone_payment(
     original = get_original_payment_payload(payment)
     if not isinstance(original.get("marketplace"), dict):
         raise HTTPException(409, "No se pudo verificar la reserva original.")
-    released = restore_pharmacy_reservation(db, original["marketplace"])
+    released = False if was_test(db, payment_id=payment.id) else restore_pharmacy_reservation(db, original["marketplace"])
     payment.status = "not_confirmed"
     payment.raw_payload = json.dumps({
         "previous_payload": payment.raw_payload,

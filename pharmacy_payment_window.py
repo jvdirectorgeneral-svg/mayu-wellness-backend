@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
+from pharmacy_stock_launch import was_test
 import models
 from database import SessionLocal
 from marketplace_paypal import get_original_payment_payload
@@ -46,12 +47,13 @@ def expire_locked(db, payment, now, restore_inventory):
         return False
     # WAITING is issued only by the gated checkout. No provider link or
     # payment order can have been issued while it is in this state.
-    if not restore_inventory(db, original["marketplace"]):
+    historical = was_test(db, payment_id=payment.id)
+    if not historical and not restore_inventory(db, original["marketplace"]):
         raise HTTPException(409, "No se pudo comprobar el inventario reservado.")
     payment.status = EXPIRED
     payment.raw_payload = json.dumps({"previous_payload": payment.raw_payload,
         "pharmacy_expiry": {"reason": "no_payment_attempt", "expired_at": (payment.created_at + WINDOW).isoformat(),
-                            "released_at": now.isoformat(), "inventory_released": True}})
+                            "released_at": None if historical else now.isoformat(), "inventory_released": not historical, "prelaunch_test": historical}})
     return True
 
 
