@@ -13,7 +13,7 @@ from typing import Annotated, Literal, Optional, List
 import json
 import secrets
 from pharmacy_stock_release import restore_pharmacy_reservation
-from datetime import datetime
+from datetime import date, datetime
 from urllib.parse import urlsplit
 import os
 import html
@@ -1808,3 +1808,21 @@ def update_order_by_pharmacy_logistics(
         "message": "Orden actualizada por logística",
         "order": order_to_dict(order),
     }
+
+
+@router.get("/admin/reportes-ventas", summary="Descargar el reporte de ventas e inventario en PDF y Excel")
+def admin_sales_reports(desde: Optional[date] = None,
+                       hasta: Optional[date] = None,
+                       db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
+    """Dos archivos del mismo corte. Solo Administración de Farmacia."""
+    from base64 import b64encode
+    from fastapi.responses import JSONResponse
+    from pharmacy_sales_report import build
+    from pharmacy_report_files import export_pdf, export_xlsx
+    require_pharmacy_admin(current_user)
+    data=build(db,desde,hasta)
+    db.rollback()  # end the read-only snapshot before formatting either download
+    return JSONResponse(dict(desde=str(data['start']),hasta=str(data['end']),apertura=str(data['launched']),
+        corte=data['at'].isoformat(timespec='seconds'),pedidos=data['count'],
+        pdf=b64encode(export_pdf(data)).decode('ascii'),xlsx=b64encode(export_xlsx(data)).decode('ascii')),
+        headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
