@@ -1236,6 +1236,9 @@ class MarketplaceStockPool(Base):
     name = Column(String, nullable=False, unique=True)
     unit = Column(String, nullable=False)
     balance = Column(Integer, nullable=True)
+    catalog_key = Column(String, nullable=True, unique=True)
+    opening_reference = Column(Integer, nullable=True)
+    count_revision = Column(Integer, nullable=False, default=0, server_default="0")
 
 
 class MarketplaceStockPresentation(Base):
@@ -1244,6 +1247,7 @@ class MarketplaceStockPresentation(Base):
     product_id = Column(Integer, ForeignKey("marketplace_products.id"), primary_key=True)
     pool_id = Column(Integer, ForeignKey("marketplace_stock_pools.id"), nullable=False, index=True)
     amount = Column(Integer, nullable=False)
+    first_count_revision = Column(Integer, nullable=True)
     pool = relationship("MarketplaceStockPool")
 
 

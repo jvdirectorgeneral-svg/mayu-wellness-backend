@@ -2,11 +2,12 @@ from fastapi.responses import FileResponse
 from marketplace_email_style import EMAIL_FONT_DIR, marketplace_email
 from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from pydantic import BaseModel
 from pydantic import StrictInt
 from pharmacy_checkout_privacy import checkout_consent
-from inventory_quantities import InventoryUnit, Presentation, required_by_pool
+from inventory_quantities import InventoryUnit
+from pharmacy_stock_catalog import admin_inventory, catalog_lock, family, reconcile, uses_legacy
 from typing import Annotated, Literal, Optional, List
 import json
 import secrets
@@ -224,7 +225,7 @@ def is_essential_oil(product):
 
 def inventory_stock(product):
     variant = product.stock_presentation
-    if variant is None:
+    if variant is None or uses_legacy(variant, variant.pool):
         # Imported essential-oil stock is not a confirmed physical count.
         return 0 if is_essential_oil(product) else product.stock
     return variant.pool.balance // variant.amount if variant.pool.balance is not None else 0
@@ -234,32 +235,40 @@ def check_inventory(db, lines, *, consume=False):
     """Validate the whole basket (including repeated IDs and mixed sizes)."""
     from collections import Counter
 
-    pool_lines = []
-    units = Counter()
+    quantities = Counter()
     for product, quantity in lines:
+        if type(quantity) is not int or quantity <= 0:
+            raise HTTPException(400, "Cantidad de producto inválida")
+        quantities[product.id] += quantity
+    q = db.query(models.MarketplaceProduct).filter(models.MarketplaceProduct.id.in_(quantities)).order_by(models.MarketplaceProduct.id)
+    products = (q.with_for_update() if consume else q).populate_existing().all()
+    if len(products) != len(quantities):
+        raise HTTPException(409, "Cambió el catálogo. Vuelve a revisar tu carrito.")
+    ids = {p.stock_presentation.pool_id for p in products if p.stock_presentation}
+    q = db.query(models.MarketplaceStockPool).filter(models.MarketplaceStockPool.id.in_(ids)).order_by(models.MarketplaceStockPool.id)
+    pools = {r.id: r for r in (q.with_for_update() if consume else q).populate_existing().all()}
+    totals = Counter()
+    entries = []
+    for product in products:
         variant = product.stock_presentation
-        if variant is None:
-            units[product.id] += quantity
+        qty = quantities[product.id]
+        pool = pools[variant.pool_id] if variant else None
+        if pool is not None and not uses_legacy(variant, pool):
+            totals[pool.id] += qty * variant.amount
         else:
-            pool_lines.append((Presentation(variant.pool_id, InventoryUnit(variant.pool.unit), variant.amount), quantity))
-    totals = required_by_pool(pool_lines)
-    debits = []
-    for pool_id, amount in sorted(totals.items()):
-        q = db.query(models.MarketplaceStockPool).filter_by(id=pool_id)
-        pool = (q.with_for_update() if consume else q).populate_existing().one()
+            if (0 if is_essential_oil(product) else product.stock) < qty:
+                raise HTTPException(400, f"Stock insuficiente: {product.name}")
+            entries.append((product, "stock", qty, "product", "unit"))
+    for pool_id, amount in totals.items():
+        pool = pools[pool_id]
         if pool.balance is None or pool.balance < amount:
-            raise HTTPException(status_code=400, detail=f"Stock insuficiente: {pool.name}")
-        if consume:
-            pool.balance -= amount
-            debits.append({"kind": "pool", "id": pool.id, "amount": amount, "unit": pool.unit})
-    for product_id, quantity in sorted(units.items()):
-        q = db.query(models.MarketplaceProduct).filter_by(id=product_id)
-        product = (q.with_for_update() if consume else q).populate_existing().one()
-        if inventory_stock(product) < quantity:
-            raise HTTPException(status_code=400, detail=f"Stock insuficiente: {product.name}")
-        if consume:
-            product.stock -= quantity
-            debits.append({"kind": "product", "id": product.id, "amount": quantity, "unit": "unit"})
+            raise HTTPException(400, f"Stock insuficiente: {pool.name}")
+        entries.append((pool, "balance", amount, "pool", pool.unit))
+    debits = []
+    if consume:
+        for row, field, amount, kind, unit in entries:
+            setattr(row, field, getattr(row, field) - amount)
+            debits.append(dict(kind=kind, id=row.id, amount=amount, unit=unit))
     return debits
 
 
@@ -282,6 +291,7 @@ class StockBalanceInput(BaseModel):
 def configure_stock_pool(payload: StockPoolInput, db: Session = Depends(get_db),
                          current_user: models.User = Depends(get_current_user)):
     require_pharmacy_admin(current_user)
+    catalog_lock(db)
     name = payload.name.strip()
     ids = {v.product_id for v in payload.presentations}
     if not name or not ids or len(ids) != len(payload.presentations):
@@ -318,6 +328,7 @@ def set_stock_balance(pool_id: int, payload: StockBalanceInput, db: Session = De
     pool = db.query(models.MarketplaceStockPool).filter_by(id=pool_id).with_for_update().first()
     if pool is None:
         raise HTTPException(status_code=404, detail="Saldo de inventario no encontrado")
+    pool.count_revision += 1
     pool.balance = payload.balance
     db.commit()
     return {"id": pool.id, "balance": pool.balance, "unit": pool.unit}
@@ -332,11 +343,7 @@ def product_to_dict(product: models.MarketplaceProduct, *, admin=False, include_
         "price": product.price,
         "stock": inventory_stock(product),
         **({"requires_inventory_setup": is_essential_oil(product) and product.stock_presentation is None} if admin else {}),
-        **({"inventory": {"id": product.stock_presentation.pool_id,
-                          "name": product.stock_presentation.pool.name,
-                          "unit": product.stock_presentation.pool.unit,
-                          "balance": product.stock_presentation.pool.balance,
-                          "amount": product.stock_presentation.amount}}
+        **({"inventory": admin_inventory(product.stock_presentation)}
            if admin and product.stock_presentation else {}),
         "image_url": product.image_url,
         "video_url": getattr(product, "video_url", None),
@@ -381,12 +388,12 @@ def set_bulk_stock_balances(
 
     pool_ids = [key for kind, key in changes if kind == "pool"]
     product_ids = [key for kind, key in changes if kind == "product"]
-    pools = db.query(models.MarketplaceStockPool).filter(
-        models.MarketplaceStockPool.id.in_(pool_ids)
-    ).order_by(models.MarketplaceStockPool.id).with_for_update().all()
     products = db.query(models.MarketplaceProduct).filter(
         models.MarketplaceProduct.id.in_(product_ids)
     ).order_by(models.MarketplaceProduct.id).with_for_update().all()
+    pools = db.query(models.MarketplaceStockPool).filter(
+        models.MarketplaceStockPool.id.in_(pool_ids)
+    ).order_by(models.MarketplaceStockPool.id).with_for_update().all()
     if len(pools) != len(pool_ids) or len(products) != len(product_ids):
         raise HTTPException(status_code=409, detail="Cambió el catálogo. Recarga el inventario antes de guardar.")
 
@@ -400,6 +407,7 @@ def set_bulk_stock_balances(
             raise HTTPException(status_code=409, detail=f"Cambió el saldo de {product.name}. Recarga el inventario.")
 
     for pool in pools:
+        pool.count_revision += 1
         pool.balance = changes["pool", pool.id].balance
     for product in products:
         product.stock = changes["product", product.id].balance
@@ -1112,7 +1120,7 @@ def get_public_products(
     search: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
-    query = db.query(models.MarketplaceProduct).filter(models.MarketplaceProduct.active == True)
+    query = db.query(models.MarketplaceProduct).options(selectinload(models.MarketplaceProduct.stock_presentation).selectinload(models.MarketplaceStockPresentation.pool), selectinload(models.MarketplaceProduct.category_rel)).filter(models.MarketplaceProduct.active == True)
 
     if category_id:
         query = query.filter(models.MarketplaceProduct.category_id == category_id)
@@ -1126,7 +1134,7 @@ def get_public_products(
     return {"items": [product_to_dict(p, include_suggested_dose=False) for p in products]}
 
 
-@router.get("/admin/products")
+@router.get("/admin/products", description="Inventario general por producto. Los saldos anteriores se conservan hasta confirmar el conteo físico.")
 def get_admin_products(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -1134,7 +1142,7 @@ def get_admin_products(
     require_pharmacy_admin(current_user)
 
     products = (
-        db.query(models.MarketplaceProduct)
+        db.query(models.MarketplaceProduct).options(selectinload(models.MarketplaceProduct.stock_presentation).selectinload(models.MarketplaceStockPresentation.pool), selectinload(models.MarketplaceProduct.category_rel))
         .order_by(models.MarketplaceProduct.id.desc())
         .all()
     )
@@ -1184,7 +1192,12 @@ def create_product(
         created_by=current_user.id,
     )
 
+    catalog_lock(db)
     db.add(product)
+    db.flush()
+    group = family(product)
+    if group:
+        reconcile(db, group[0], new_id=product.id)
     db.commit()
     db.refresh(product)
 
@@ -1203,6 +1216,7 @@ def update_product(
 ):
     require_pharmacy_admin(current_user)
 
+    catalog_lock(db)
     product = (
         db.query(models.MarketplaceProduct)
         .filter(models.MarketplaceProduct.id == product_id)
@@ -1212,6 +1226,8 @@ def update_product(
     if not product:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
 
+    old_group = family(product)
+    binding = product.stock_presentation
     if payload.category_id is not None:
         if payload.category_id != 0:
             category = (
@@ -1239,6 +1255,12 @@ def update_product(
 
         setattr(product, field, value)
 
+    group = family(product)
+    if binding and old_group != group and binding.pool.catalog_key:
+        db.rollback()
+        raise HTTPException(409, "Para cambiar la fórmula o el tamaño vinculado a un saldo, crea otra presentación.")
+    if not binding and group:
+        reconcile(db, group[0])
     db.commit()
     db.refresh(product)
 

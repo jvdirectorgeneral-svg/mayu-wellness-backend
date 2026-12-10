@@ -1,6 +1,7 @@
 """Exact-once release is coordinated by the locked payment or order state."""
 from fastapi import HTTPException
 import models
+from pharmacy_stock_catalog import uses_legacy
 
 def restore_pharmacy_reservation(db, marketplace):
     if marketplace.get("inventory_reserved") is not True:
@@ -20,7 +21,7 @@ def restore_pharmacy_reservation(db, marketplace):
             if not product or type(qty) is not int or qty <= 0:
                 raise HTTPException(409, error)
             variant = product.stock_presentation
-            if variant is None:
+            if variant is None or variant.pool.catalog_key or variant.first_count_revision is not None:
                 debits.append({"kind": "product", "id": product.id, "amount": qty, "unit": "unit"})
             elif _is_essential_oil(product) and variant.pool.unit == "ml":
                 debits.append({"kind": "pool", "id": variant.pool_id, "amount": qty * variant.amount, "unit": "ml"})
@@ -34,15 +35,35 @@ def restore_pharmacy_reservation(db, marketplace):
             raise HTTPException(409, error)
         key = (line["kind"], line["id"], line["unit"])
         totals[key] = totals.get(key, 0) + line["amount"]
+    product_ids = {i for kind, i, _ in totals if kind == "product"}
+    products = {p.id: p for p in db.query(models.MarketplaceProduct).filter(
+        models.MarketplaceProduct.id.in_(product_ids)).order_by(models.MarketplaceProduct.id)
+        .with_for_update().populate_existing().all()}
+    pool_ids = {i for kind, i, _ in totals if kind == "pool"}
+    pool_ids.update(p.stock_presentation.pool_id for p in products.values() if p.stock_presentation)
+    pools = {p.id: p for p in db.query(models.MarketplaceStockPool).filter(
+        models.MarketplaceStockPool.id.in_(pool_ids)).order_by(models.MarketplaceStockPool.id)
+        .with_for_update().populate_existing().all()}
     credits = []
-    for (kind, row_id, unit), amount in sorted(totals.items()):
-        model = models.MarketplaceStockPool if kind == "pool" else models.MarketplaceProduct
-        row = db.query(model).filter_by(id=row_id).with_for_update().populate_existing().first()
-        if row is None or (kind == "pool" and (row.balance is None or row.unit != unit)) or (
-            kind == "product" and (row.stock_presentation is not None or unit != "unit")
-        ):
-            raise HTTPException(409, error)
-        credits.append((row, "balance" if kind == "pool" else "stock", amount))
+    for (kind, row_id, unit), amount in totals.items():
+        if kind == "pool":
+            pool = pools.get(row_id)
+            if pool is None or pool.balance is None or pool.unit != unit:
+                raise HTTPException(409, error)
+            credits.append((pool, "balance", amount))
+        else:
+            row = products.get(row_id)
+            if row is None or unit != "unit":
+                raise HTTPException(409, error)
+            variant = row.stock_presentation
+            if variant:
+                pool = pools[variant.pool_id]
+                if not pool.catalog_key and variant.first_count_revision is None:
+                    raise HTTPException(409, error)
+                if not uses_legacy(variant, pool) and pool.balance is not None:
+                    credits.append((pool, "balance", amount * variant.amount))
+                    continue
+            credits.append((row, "stock", amount))
     for row, field, amount in credits:
         setattr(row, field, getattr(row, field) + amount)
     return True

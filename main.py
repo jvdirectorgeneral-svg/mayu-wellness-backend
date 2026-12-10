@@ -48,6 +48,11 @@ Base.metadata.create_all(bind=engine)
 # marketing tables before CRM fields were added.
 with engine.begin() as connection:
     for statement in (
+        "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS catalog_key VARCHAR",
+        "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS opening_reference INTEGER",
+        "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS count_revision INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE marketplace_stock_presentations ADD COLUMN IF NOT EXISTS first_count_revision INTEGER",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_marketplace_stock_pools_catalog_key ON marketplace_stock_pools(catalog_key)",
         "ALTER TABLE marketplace_orders ADD COLUMN IF NOT EXISTS buyer_account_id INTEGER",
         "CREATE INDEX IF NOT EXISTS ix_marketplace_orders_buyer_account_id ON marketplace_orders(buyer_account_id)",
         "CREATE INDEX IF NOT EXISTS ix_pharmacy_checkout_window ON membership_payments(created_at,id) "
@@ -91,6 +96,10 @@ with engine.begin() as connection:
         "details TEXT)"
     ))
 
+
+from pharmacy_stock_catalog import reconcile as reconcile_stock_catalog
+with SessionLocal.begin() as db:
+    reconcile_stock_catalog(db)
 
 app = FastAPI(
     title="Mayu Wellness API",
