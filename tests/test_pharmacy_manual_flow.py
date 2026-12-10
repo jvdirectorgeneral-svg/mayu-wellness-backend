@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import unittest
+from pharmacy_checkout_privacy import VERSION
 from types import SimpleNamespace
 from unittest.mock import patch
 os.environ.setdefault("DATABASE_URL", "sqlite://")
@@ -39,9 +40,11 @@ class ManualPayments(unittest.TestCase):
         self.mail_card=self.enterContext(patch.object(pay,"notify_pharmacy_purchase_confirmed"))
 
     def wa(self, owner=True):
-        result = market.create_marketplace_order(market.MarketplaceOrderCreate(
+        result = market.create_marketplace_order(market.MarketplaceOrderCreate(checkout_privacy_version=VERSION,
             items=[{"product_id":1,"quantity":2}],customer_name="Prueba",customer_phone="000",
             customer_email="demo@example.invalid"), self.db, self.buyer if owner else None)
+        row = self.db.get(models.MarketplaceOrder, result["order"]["id"])
+        self.assertEqual(json.loads(row.raw_payment_payload)["marketplace"]["checkout_privacy"]["version"], VERSION)
         return result["order"]["id"]
 
     def act(self, id, state, **kw):
@@ -89,7 +92,7 @@ class ManualPayments(unittest.TestCase):
         with patch.object(pay,"payphone_headers"), patch.object(pay,"PAYPHONE_STORE_ID","fake"), patch.object(
               pay,"send_pharmacy_order_received_email"), patch.object(pay,"send_pharmacy_payphone_request_alert"), patch.object(
               pay,"resolve_marketplace_buyer_user",return_value=SimpleNamespace(id=8,name="Demo",phone="000",email="demo@example.invalid")):
-            cart=pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(buyer_name="Demo",
+            cart=pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(checkout_privacy_version=VERSION, buyer_name="Demo",
                  buyer_phone="000",buyer_email="demo@example.invalid",items=[{"product_id":1,"quantity":2}]),self.db,buyer_account_id=8)
         self.team_card.assert_called_once()
         ref=cart["clientTransactionId"]
@@ -113,6 +116,7 @@ class ManualPayments(unittest.TestCase):
         self.assertEqual((o.status,o.total,o.buyer_account_id,self.stock()),("admin_approved",6,8,13))
         self.mail_card.assert_called_once()
         self.team_card.assert_called_once()
+        self.assertEqual(json.loads(o.raw_payment_payload)["marketplace"]["checkout_privacy"]["version"], VERSION)
         public=pay.confirm_marketplace_payphone_payment(pay.PayphoneConfirmRequest(clientTransactionId=ref),self.db)
         self.assertEqual(public["pharmacy_fulfillment"],{"marketplace_order_code":o.order_code})
         for _ in range(2): self.assertEqual(self.act(o.id,"cancelled")["payment_status"],"refund_pending")

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from pydantic import StrictInt
+from pharmacy_checkout_privacy import checkout_consent
 from inventory_quantities import InventoryUnit, Presentation, required_by_pool
 from typing import Annotated, Literal, Optional, List
 import json
@@ -126,6 +127,7 @@ class MarketplaceOrderCreate(BaseModel):
     pharmacy_loyalty_identifier: Optional[str] = None
     doctor_prescriber_identifier: Optional[str] = None
     payment_method: str = "whatsapp"
+    checkout_privacy_version: Optional[str] = None
 
 
 class MarketplaceOrderAdminUpdate(BaseModel):
@@ -1278,6 +1280,7 @@ def create_marketplace_order(
     db: Session = Depends(get_db),
     buyer: Annotated[Optional[models.User], Depends(get_checkout_user)] = None,
 ):
+    consent = checkout_consent(payload.checkout_privacy_version)
     if not payload.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío")
 
@@ -1343,7 +1346,7 @@ def create_marketplace_order(
     order = models.MarketplaceOrder(
         order_code=generate_order_code(),
         buyer_account_id=buyer.id if buyer else None,
-        raw_payment_payload=json.dumps({"marketplace":{"inventory_reserved":True,"inventory_debits":debits}}),
+        raw_payment_payload=json.dumps({"marketplace":{"inventory_reserved":True,"inventory_debits":debits,"checkout_privacy":consent}}),
         user_id=user_id,
         customer_name=customer_name,
         customer_phone=customer_phone,

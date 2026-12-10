@@ -1,5 +1,6 @@
 import os
 import unittest
+from pharmacy_checkout_privacy import VERSION
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -42,8 +43,8 @@ class PharmacyBillingTests(unittest.TestCase):
             items = [dict(product_id=1, quantity=1)]
             calls = [
                 (marketplace.create_marketplace_order,
-                 marketplace.MarketplaceOrderCreate(customer_name="Demo", customer_phone="099", items=items)),
-                (payphone.build_marketplace_payphone_payment, payphone.PayphoneMarketplaceCartRequest(items=items)),
+                 marketplace.MarketplaceOrderCreate(checkout_privacy_version=VERSION, customer_name="Demo", customer_phone="099", items=items)),
+                (payphone.build_marketplace_payphone_payment, payphone.PayphoneMarketplaceCartRequest(checkout_privacy_version=VERSION, items=items)),
                 (marketplace_paypal.create_marketplace_paypal_cart_order,
                  marketplace_paypal.MarketplacePayPalCreateCartOrderRequest(items=items)),
             ]

@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Optional, Literal, List
 
 import requests
+from pharmacy_checkout_privacy import checkout_consent
 from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException, Form
 from fastapi.responses import RedirectResponse, HTMLResponse, Response
@@ -177,6 +178,7 @@ class PayphoneMarketplaceCartItem(BaseModel):
 
 
 class PayphoneMarketplaceCartRequest(BaseModel):
+    checkout_privacy_version: Optional[str] = None
     item_type: str = "pharmacy"
     user_id: Optional[int] = None
     buyer_name: Optional[str] = None
@@ -653,6 +655,7 @@ def build_marketplace_payphone_payment(
     if clean_item_type not in {"pharmacy", "education"}:
         raise HTTPException(status_code=400, detail="item_type debe ser pharmacy o education")
 
+    consent = checkout_consent(payload.checkout_privacy_version) if clean_item_type == "pharmacy" else None
     if not payload.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío")
 
@@ -805,6 +808,7 @@ def build_marketplace_payphone_payment(
             "marketplace": {
                 "item_type": clean_item_type,
                 "inventory_reserved": reserved,
+                **({"checkout_privacy": consent} if reserved else {}),
                 "buyer_account_id": buyer_account_id if reserved else None,
                 "inventory_debits": inventory_debits,
                 "items": [
