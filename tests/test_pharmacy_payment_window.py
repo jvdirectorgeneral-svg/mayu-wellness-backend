@@ -39,7 +39,7 @@ class CheckoutWindowTests(unittest.TestCase):
         self.db.commit()
         self.user = SimpleNamespace(id=1,name="Demo",phone="000",email="demo@example.invalid",role="pharmacy_admin",is_active=True)
         st = self.enterContext(ExitStack())
-        for name in ("send_pharmacy_order_received_email","send_pharmacy_payphone_request_alert","payphone_headers"):
+        for name in ("notify_pharmacy_new_order","send_pharmacy_order_received_email","send_pharmacy_payphone_request_alert","payphone_headers"):
             st.enter_context(patch.object(api,name,return_value={}))
         st.enter_context(patch.object(api,"resolve_marketplace_buyer_user",return_value=self.user))
         st.enter_context(patch.object(api,"PAYPHONE_STORE_ID","fake"))

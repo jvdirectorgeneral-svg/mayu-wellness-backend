@@ -158,6 +158,27 @@ def pharmacy_order_product_rows(items: list) -> str:
     )
 
 
+PHARMACY_NEW_ORDER_TEAM_EMAIL = "liderfarmaciacuenca@gmail.com"
+
+
+def notify_pharmacy_new_order(*, reference: str, channel: str, total: float, created_at: datetime):
+    """First event only. Never send a customer's address, ID or payment instructions."""
+    body = f"""
+    <div style="max-width:680px;margin:auto;color:#17201f">
+      {mayu_email_header("Nuevo pedido · Marketplace Mayu")}
+      <div style="padding:24px">
+        <p>Se registró un nuevo pedido por {html.escape(channel)}.</p>
+        <p><strong>Referencia</strong> {html.escape(reference)}</p>
+        <p><strong>Fecha del pedido</strong> {pharmacy_order_date(created_at)}</p>
+        <p><strong>Total</strong> ${float(total):.2f} USD</p>
+        <p>El pago está pendiente de verificación. Revisa la referencia en el panel de Farmacia.</p>
+      </div>
+    </div>
+    """
+    return safe_send_email(PHARMACY_NEW_ORDER_TEAM_EMAIL, "Nuevo pedido", marketplace_email(body),
+                           idempotency_key=f"marketplace-new-order/{channel.lower()}/{reference}")
+
+
 def send_pharmacy_order_received_email(
     client_transaction_id: str,
     buyer_name: str,

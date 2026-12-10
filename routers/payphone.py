@@ -41,6 +41,8 @@ from marketplace import (
 from marketplace_email_style import marketplace_email
 from notification_service import (
     add_tracking_history,
+    notify_pharmacy_new_order,
+    PHARMACY_NEW_ORDER_TEAM_EMAIL,
     pharmacy_order_product_rows,
     notify_pharmacy_purchase_confirmed,
     send_pharmacy_order_received_email,
@@ -88,7 +90,7 @@ def send_pharmacy_payphone_request_alert(
             "PHARMACY_ORDER_ALERT_EMAILS",
             DEFAULT_PHARMACY_ORDER_ALERT_EMAILS,
         ).split(",")
-        if email.strip()
+        if email.strip() and email.strip().casefold() != PHARMACY_NEW_ORDER_TEAM_EMAIL.casefold()
     ]
     product_rows = pharmacy_order_product_rows(items)
     body = f"""
@@ -859,6 +861,7 @@ def build_marketplace_payphone_payment(
     pharmacy_alerts = None
     buyer_order_email = None
     if clean_item_type == "pharmacy":
+        notify_pharmacy_new_order(reference=client_transaction_id, channel="PayPhone", total=total, created_at=payment.created_at)
         buyer_order_email = send_pharmacy_order_received_email(
             created_at=payment.created_at,
             client_transaction_id=client_transaction_id,

@@ -24,6 +24,7 @@ from marketing_contacts import upsert_marketing_contact
 from notification_service import (
     SHIPPING_CALL_NOTICE,
     shipment_notes,
+    notify_pharmacy_new_order,
     add_tracking_history,
     mayu_email_header,
     notify_customer_order,
@@ -1271,7 +1272,7 @@ def delete_product(
     }
 
 
-@router.post("/orders", description=BILLING_RULE)
+@router.post("/orders", description=BILLING_RULE + " Al crear el pedido se envía un único aviso interno Nuevo pedido.")
 def create_marketplace_order(
     payload: MarketplaceOrderCreate,
     db: Session = Depends(get_db),
@@ -1405,6 +1406,7 @@ def create_marketplace_order(
     db.commit()
     db.refresh(order)
 
+    notify_pharmacy_new_order(reference=order.order_code, channel="WhatsApp", total=order.total, created_at=order.created_at)
     buyer_email = send_marketplace_order_received_email(order)
 
     return {

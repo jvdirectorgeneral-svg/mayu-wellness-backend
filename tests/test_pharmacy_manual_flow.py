@@ -33,6 +33,8 @@ class ManualPayments(unittest.TestCase):
               (market,"notify_customer_order"),(market,"safe_send_push_to_roles"),(pay,"safe_send_push_to_roles"),
               (fulfillment,"safe_send_push_to_roles"),(fulfillment,"upsert_marketing_contact")):
             self.enterContext(patch.object(mod,attr))
+        self.team_wa=self.enterContext(patch.object(market,"notify_pharmacy_new_order"))
+        self.team_card=self.enterContext(patch.object(pay,"notify_pharmacy_new_order"))
         self.mail_wa=self.enterContext(patch.object(market,"notify_pharmacy_purchase_confirmed"))
         self.mail_card=self.enterContext(patch.object(pay,"notify_pharmacy_purchase_confirmed"))
 
@@ -80,6 +82,8 @@ class ManualPayments(unittest.TestCase):
             for _ in range(2): self.assertEqual(self.act(i,"refunded",refund_reference="TEST-ref")["payment_status"],"refunded")
             self.assertEqual(self.stock(),start if restock else start-2)
         self.assertEqual(self.mail_wa.call_count,2)
+        self.assertEqual(self.team_wa.call_count,2)
+        self.team_card.assert_not_called()
 
     def test_payphone_only_operator_can_move_the_order_and_credit_once(self):
         with patch.object(pay,"payphone_headers"), patch.object(pay,"PAYPHONE_STORE_ID","fake"), patch.object(
@@ -87,6 +91,7 @@ class ManualPayments(unittest.TestCase):
               pay,"resolve_marketplace_buyer_user",return_value=SimpleNamespace(id=8,name="Demo",phone="000",email="demo@example.invalid")):
             cart=pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(buyer_name="Demo",
                  buyer_phone="000",buyer_email="demo@example.invalid",items=[{"product_id":1,"quantity":2}]),self.db,buyer_account_id=8)
+        self.team_card.assert_called_once()
         ref=cart["clientTransactionId"]
         p=self.db.get(models.MembershipPayment,cart["payment_id"])
         with patch.object(pay,"create_payphone_link",return_value={"link":"https://example.invalid/pay"}):
@@ -107,6 +112,7 @@ class ManualPayments(unittest.TestCase):
         o=self.db.query(models.MarketplaceOrder).one()
         self.assertEqual((o.status,o.total,o.buyer_account_id,self.stock()),("admin_approved",6,8,13))
         self.mail_card.assert_called_once()
+        self.team_card.assert_called_once()
         public=pay.confirm_marketplace_payphone_payment(pay.PayphoneConfirmRequest(clientTransactionId=ref),self.db)
         self.assertEqual(public["pharmacy_fulfillment"],{"marketplace_order_code":o.order_code})
         for _ in range(2): self.assertEqual(self.act(o.id,"cancelled")["payment_status"],"refund_pending")
