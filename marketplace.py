@@ -561,7 +561,7 @@ def order_to_dict(order: models.MarketplaceOrder):
 
 def build_marketplace_whatsapp_message(order: models.MarketplaceOrder) -> str:
     lines = [
-        f"Hola Mayu, deseo confirmar mi pedido {order.order_code}.",
+        f"Hola, Mayu. Necesito el código QR o los datos de la cuenta bancaria para pagar el siguiente pedido: {order.order_code}.",
         "",
         "PRODUCTOS:",
     ]

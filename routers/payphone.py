@@ -1210,7 +1210,12 @@ def list_pending_pharmacy_payphone_payments(
     rejected = db.query(models.MembershipPayment.paypal_order_id, models.MembershipPayment.created_at).filter_by(
         provider="payphone", payment_type="marketplace_pharmacy", status=window.EXPIRED
     ).order_by(models.MembershipPayment.created_at.desc()).limit(100).all()
-    return {"items": items, "total": len(items), "expired": [
+    declined = db.query(models.MembershipPayment.payment_reference, models.MembershipPayment.paypal_order_id).filter_by(
+        provider="payphone", payment_type="marketplace_pharmacy", status="not_confirmed"
+    ).order_by(models.MembershipPayment.created_at.desc()).limit(100).all()
+    return {"items": items, "total": len(items), "declined": [
+        {"reference": reference or fallback} for reference, fallback in declined
+    ], "expired": [
         {"reference": ref, "expired_at": (created + window.WINDOW).isoformat() + "Z"} for ref, created in rejected
     ]}
 

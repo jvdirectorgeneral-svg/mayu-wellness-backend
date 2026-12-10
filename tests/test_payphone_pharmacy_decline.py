@@ -66,7 +66,10 @@ class PharmacyDeclineTests(unittest.TestCase):
         self.assertEqual(self.balances(), (100,9))
         self.assertTrue(self.decline(p)["already_declined"])
         self.assertEqual(self.balances(), (100,9))
-        self.assertEqual(api.list_pending_pharmacy_payphone_payments(self.db,self.admin)["total"],0)
+        queue = api.list_pending_pharmacy_payphone_payments(self.db,self.admin)
+        self.assertEqual(queue["total"], 0)
+        self.assertEqual(queue["declined"], [{"reference": "DEMO-1"}])
+        self.assertEqual(queue["expired"], [])
         self.assertEqual(self.db.query(models.MarketplaceOrder).count(),0)
         with self.assertRaises(HTTPException) as exc:
             api.admin_confirm_pharmacy_payphone_payment(p.id,self.db,self.admin)
