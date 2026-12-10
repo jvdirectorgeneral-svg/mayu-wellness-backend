@@ -1176,6 +1176,7 @@ def list_pending_pharmacy_payphone_payments(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Pagos PayPhone de Farmacia separados en pendientes (items), vencidos (expired) y no confirmados por el administrador (declined)."""
     require_payphone_pharmacy_admin(current_user)
     payments = (
         db.query(models.MembershipPayment)
