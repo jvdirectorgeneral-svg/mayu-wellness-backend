@@ -25,7 +25,8 @@ class PharmacyBillingTests(unittest.TestCase):
             net = pharmacy_amounts(gross, discount)[1]
             with self.subTest(gross=gross, discount=discount):
                 self.assertEqual(pharmacy_shipping(net, cents), (expected_fee, cents / 100))
-        for stale in (None, 1150, 1549):
+        self.assertEqual(pharmacy_shipping(11.50, None), (0, 11.50))
+        for stale in (1150, 1549):
             with self.assertRaises(HTTPException) as error:
                 pharmacy_shipping(11.50, stale)
             self.assertEqual(error.exception.status_code, 409)

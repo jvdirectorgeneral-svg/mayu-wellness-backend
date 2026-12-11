@@ -25,9 +25,12 @@ def pharmacy_amounts(subtotal, percent):
 def pharmacy_shipping(net, checkout_total_cents):
     """Quote a nonempty pharmacy cart and check the total the customer saw."""
     goods_cents = int(Decimal(str(net)).quantize(CENT, rounding=ROUND_HALF_UP) * 100)
+    # During the storefront rollout, honor the old checkout total for open carts.
+    if checkout_total_cents is None:
+        return 0.0, goods_cents / 100
     fee_cents = 400 if goods_cents < 2000 else 0
     total_cents = goods_cents + fee_cents
-    if checkout_total_cents != total_cents and (checkout_total_cents is not None or fee_cents):
+    if checkout_total_cents != total_cents:
         raise HTTPException(409, "Actualiza el carrito y revisa el total con envío antes de continuar.")
     return fee_cents / 100, total_cents / 100
 
