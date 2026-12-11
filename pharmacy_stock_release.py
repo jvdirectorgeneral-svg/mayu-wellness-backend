@@ -2,10 +2,12 @@
 from fastapi import HTTPException
 import models
 from pharmacy_stock_catalog import uses_legacy
+from pharmacy_stock_launch import stock_operation_lock
 
 def restore_pharmacy_reservation(db, marketplace):
     if marketplace.get("inventory_reserved") is not True:
         return False
+    stock_operation_lock(db)
     error = "No se pudo identificar el saldo original de la reserva. Revisa el inventario antes de continuar."
     debits = marketplace.get("inventory_debits")
     if debits is None:
@@ -35,6 +37,19 @@ def restore_pharmacy_reservation(db, marketplace):
             raise HTTPException(409, error)
         key = (line["kind"], line["id"], line["unit"])
         totals[key] = totals.get(key, 0) + line["amount"]
+    # Translate reservations made before a sealed blend switched to per-item stock.
+    pool_ids = [i for kind, i, _ in totals if kind == "pool"]
+    archived = db.query(models.MarketplaceStockPool).filter(
+        models.MarketplaceStockPool.id.in_(pool_ids),
+        models.MarketplaceStockPool.packaged_product_id.isnot(None),
+    ).all() if pool_ids else []
+    for pool in archived:
+        key = ("pool", pool.id, pool.unit)
+        amount = totals.pop(key, None)
+        if amount is None or not pool.legacy_amount_per_package or amount % pool.legacy_amount_per_package:
+            raise HTTPException(409, error)
+        dest = ("product", pool.packaged_product_id, "unit")
+        totals[dest] = totals.get(dest, 0) + amount // pool.legacy_amount_per_package
     product_ids = {i for kind, i, _ in totals if kind == "product"}
     products = {p.id: p for p in db.query(models.MarketplaceProduct).filter(
         models.MarketplaceProduct.id.in_(product_ids)).order_by(models.MarketplaceProduct.id)

@@ -1,6 +1,7 @@
 from fastapi.responses import FileResponse
 from marketplace_email_style import EMAIL_FONT_DIR, marketplace_email
-from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
+from pharmacy_billing import (BILLING_RULE, merchandise_total, order_shipping_fee, pharmacy_amounts,
+                              pharmacy_shipping, shipping_label, validate_pharmacy_billing)
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session, selectinload
 from pydantic import BaseModel
@@ -8,7 +9,7 @@ from pydantic import StrictInt
 from pharmacy_checkout_privacy import checkout_consent
 from pharmacy_stock_launch import was_test, stock_operation_lock
 from inventory_quantities import InventoryUnit
-from pharmacy_stock_catalog import admin_inventory, catalog_lock, family, reconcile, uses_legacy
+from pharmacy_stock_catalog import admin_inventory, catalog_lock, family, is_oil_blend, reconcile, uses_legacy
 from typing import Annotated, Literal, Optional, List
 import json
 import secrets
@@ -130,6 +131,7 @@ class MarketplaceOrderCreate(BaseModel):
     doctor_prescriber_identifier: Optional[str] = None
     payment_method: str = "whatsapp"
     checkout_privacy_version: Optional[str] = None
+    checkout_total_cents: Optional[StrictInt] = None
 
 
 class MarketplaceOrderAdminUpdate(BaseModel):
@@ -307,6 +309,8 @@ def configure_stock_pool(payload: StockPoolInput, db: Session = Depends(get_db),
     ).order_by(models.MarketplaceProduct.id).with_for_update().all()
     if len(products) != len(ids) or any(p.stock_presentation for p in products):
         raise HTTPException(status_code=409, detail="Presentación inexistente o ya vinculada")
+    if any(is_oil_blend(p) for p in products):
+        raise HTTPException(400, "Las mezclas de aceites esenciales usan el stock por unidad de cada producto.")
     if any(is_essential_oil(p) for p in products) and (
         payload.unit != InventoryUnit.ML or any(not is_essential_oil(p) for p in products)
     ):
@@ -331,6 +335,8 @@ def set_stock_balance(pool_id: int, payload: StockBalanceInput, db: Session = De
     pool = db.query(models.MarketplaceStockPool).filter_by(id=pool_id).with_for_update().first()
     if pool is None:
         raise HTTPException(status_code=404, detail="Saldo de inventario no encontrado")
+    if pool.packaged_product_id is not None:
+        raise HTTPException(409, "Esta mezcla se cuenta por unidad. Recarga el inventario.")
     pool.count_revision += 1
     pool.balance = payload.balance
     db.commit()
@@ -338,9 +344,16 @@ def set_stock_balance(pool_id: int, payload: StockBalanceInput, db: Session = De
 
 
 def product_to_dict(product: models.MarketplaceProduct, *, admin=False, include_suggested_dose=True):
+    name, presentation = product.name, product.presentation
+    if not admin and is_oil_blend(product) and presentation:
+        volume = presentation.strip()
+        if volume.lower().endswith(("ml", "mililitros")):
+            presentation = f"1 unidad de {volume}"
+            if name.endswith(f" — {volume}"):
+                name = name.removesuffix(volume) + presentation
     return {
         "id": product.id,
-        "name": product.name,
+        "name": name,
         "category_id": product.category_id,
         "category_name": product.category_rel.name if product.category_rel else None,
         "price": product.price,
@@ -357,7 +370,7 @@ def product_to_dict(product: models.MarketplaceProduct, *, admin=False, include_
         **({"suggested_dose": product.suggested_dose} if include_suggested_dose else {}),
         "usage_instructions": product.usage_instructions,
         "warnings": product.warnings,
-        "presentation": product.presentation,
+        "presentation": presentation,
         "active": product.active,
         "created_by": product.created_by,
         "created_at": product.created_at,
@@ -401,7 +414,7 @@ def set_bulk_stock_balances(
         raise HTTPException(status_code=409, detail="Cambió el catálogo. Recarga el inventario antes de guardar.")
 
     for pool in pools:
-        if pool.balance != changes["pool", pool.id].expected:
+        if pool.packaged_product_id is not None or pool.balance != changes["pool", pool.id].expected:
             raise HTTPException(status_code=409, detail=f"Cambió el saldo de {pool.name}. Recarga el inventario.")
     for product in products:
         if product.stock_presentation or is_essential_oil(product):
@@ -436,7 +449,7 @@ def order_to_dict(order: models.MarketplaceOrder):
     doctor_percent = 22.0 if payment_method in {
         "payphone", "nuvei", "card", "credit_card", "tarjeta"
     } else 30.0
-    total = float(order.total or 0)
+    goods_total = merchandise_total(order)
     discount_percent = float(getattr(order, "discount_percent", 0) or 0)
     discount_amount = float(getattr(order, "discount_amount", 0) or 0)
     pharmacy_code = getattr(order, "pharmacy_loyalty_identifier", None)
@@ -469,7 +482,7 @@ def order_to_dict(order: models.MarketplaceOrder):
             "identifier": doctor_code,
             "commission_percent": doctor_percent if doctor_code else 0,
             "commission_amount": (
-                round(total * doctor_percent / 100, 2) if doctor_code else 0
+                round(goods_total * doctor_percent / 100, 2) if doctor_code else 0
             ),
             "description": (
                 f"Beneficio Doctor Prescriptor {doctor_percent:.0f}% por "
@@ -521,6 +534,7 @@ def order_to_dict(order: models.MarketplaceOrder):
         "affiliation_summary": affiliation_summary,
         "discount_percent": getattr(order, "discount_percent", 0),
         "discount_amount": getattr(order, "discount_amount", 0),
+        "shipping_fee": order_shipping_fee(order),
         "total": order.total,
         "currency": order.currency,
         "payment_method": order.payment_method,
@@ -632,7 +646,7 @@ def build_marketplace_whatsapp_message(order: models.MarketplaceOrder) -> str:
         )
     if getattr(order, "doctor_prescriber_identifier", None):
         lines.append(f"Doctor Prescriptor Mayu: {order.doctor_prescriber_identifier}")
-        estimated_commission = round(float(order.total or 0) * 0.30, 2)
+        estimated_commission = round(merchandise_total(order) * 0.30, 2)
         lines.append(
             f"Beneficio Doctor Prescriptor: 30% (${estimated_commission:.2f} USD)."
         )
@@ -643,6 +657,9 @@ def build_marketplace_whatsapp_message(order: models.MarketplaceOrder) -> str:
             "Este beneficio no reduce el total pagado por el cliente."
         )
 
+    fee = order_shipping_fee(order)
+    if fee is not None:
+        lines.append(f"Envío: {shipping_label(fee)}")
     lines.append(f"Total: ${float(order.total or 0):.2f} USD")
     lines.append("")
     lines.append("Gracias, quedo atento/a a la confirmación.")
@@ -655,7 +672,7 @@ def send_marketplace_order_received_email(order: models.MarketplaceOrder):
         client_transaction_id=order.order_code,
         buyer_name=order.customer_name,
         buyer_email=order.customer_email or order.billing_email,
-        total=float(order.total or 0),
+        total=float(order.total or 0), shipping_fee=order_shipping_fee(order),
         items=[{"title": item.product_name_snapshot, "quantity": item.quantity,
                 "total": item.total_snapshot} for item in order.items],
         city=order.city, address=order.address,
@@ -806,7 +823,7 @@ def credit_marketplace_doctor_if_paid(db: Session, order, sync_wallet: bool = Tr
 
     doctor_info = validate_doctor_prescriber_identifier(db, doctor_identifier)
     doctor = doctor_info["doctor"]
-    sale_amount = round(float(getattr(order, "total", 0) or 0), 2)
+    sale_amount = merchandise_total(order)
     sale_cents = int(round(sale_amount * 100))
     if sale_cents <= 0:
         return {"credited": False, "detail": "El total del pedido no permite acreditar comisión"}
@@ -1242,8 +1259,10 @@ def update_product(
             if not category:
                 raise HTTPException(status_code=404, detail="Categoría no encontrada")
 
+            product.category_rel = category
             product.category_id = payload.category_id
         else:
+            product.category_rel = None
             product.category_id = None
 
     for field, value in payload.dict(exclude_unset=True).items():
@@ -1364,6 +1383,7 @@ def create_marketplace_order(
 
     discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
     validate_pharmacy_billing(total, payload)
+    shipping_fee, total = pharmacy_shipping(total, payload.checkout_total_cents)
     if payload.payment_method != "whatsapp":
         raise HTTPException(422, "Elige el canal de pago correspondiente.")
     debits = check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
@@ -1371,7 +1391,7 @@ def create_marketplace_order(
     order = models.MarketplaceOrder(
         order_code=generate_order_code(),
         buyer_account_id=buyer.id if buyer else None,
-        raw_payment_payload=json.dumps({"marketplace":{"inventory_reserved":True,"inventory_debits":debits,"checkout_privacy":consent}}),
+        raw_payment_payload=json.dumps({"marketplace":{"inventory_reserved":True,"inventory_debits":debits,"checkout_privacy":consent,"shipping_fee":shipping_fee}}),
         user_id=user_id,
         customer_name=customer_name,
         customer_phone=customer_phone,

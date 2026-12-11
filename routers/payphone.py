@@ -13,10 +13,10 @@ from typing import Annotated, Optional, Literal, List
 
 import requests
 from pharmacy_checkout_privacy import checkout_consent
-from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
+from pharmacy_billing import BILLING_RULE, pharmacy_amounts, pharmacy_shipping, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException, Form
 from fastapi.responses import RedirectResponse, HTMLResponse, Response
-from pydantic import BaseModel
+from pydantic import StrictInt, BaseModel
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
@@ -180,6 +180,7 @@ class PayphoneMarketplaceCartItem(BaseModel):
 
 class PayphoneMarketplaceCartRequest(BaseModel):
     checkout_privacy_version: Optional[str] = None
+    checkout_total_cents: Optional[StrictInt] = None
     item_type: str = "pharmacy"
     user_id: Optional[int] = None
     buyer_name: Optional[str] = None
@@ -742,6 +743,7 @@ def build_marketplace_payphone_payment(
     if clean_item_type == "pharmacy":
         discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
         validate_pharmacy_billing(total, payload)
+        shipping_fee, total = pharmacy_shipping(total, payload.checkout_total_cents)
     else:
         total = subtotal
 
@@ -809,7 +811,7 @@ def build_marketplace_payphone_payment(
             "marketplace": {
                 "item_type": clean_item_type,
                 "inventory_reserved": reserved,
-                **({"checkout_privacy": consent} if reserved else {}),
+                **({"checkout_privacy": consent, "shipping_fee": shipping_fee} if reserved else {}),
                 "buyer_account_id": buyer_account_id if reserved else None,
                 "inventory_debits": inventory_debits,
                 "items": [
@@ -886,7 +888,7 @@ def build_marketplace_payphone_payment(
                 else None
             ),
             wellness_code=discount_code,
-            discount_amount=discount_amount,
+            discount_amount=discount_amount, shipping_fee=shipping_fee,
         )
         pharmacy_alerts = send_pharmacy_payphone_request_alert(
             client_transaction_id=client_transaction_id,
@@ -915,6 +917,7 @@ def build_marketplace_payphone_payment(
         "discount_code": discount_code,
         "discount_percent": discount_percent,
         "discount_amount": discount_amount,
+        **({"shipping_fee": shipping_fee} if reserved else {}),
         "amount": total,
         "currency": payload.currency,
         "buyer_name": buyer_name,

@@ -1237,6 +1237,8 @@ class MarketplaceStockPool(Base):
     unit = Column(String, nullable=False)
     balance = Column(Integer, nullable=True)
     catalog_key = Column(String, nullable=True, unique=True)
+    packaged_product_id = Column(Integer, nullable=True)
+    legacy_amount_per_package = Column(Integer, nullable=True)
     opening_reference = Column(Integer, nullable=True)
     count_revision = Column(Integer, nullable=False, default=0, server_default="0")
 

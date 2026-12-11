@@ -19,7 +19,7 @@ FIELDS={
  'Canales':(['Canal','Pedidos','Ventas USD','% pedidos','% ventas','Ticket medio USD','Pedidos anteriores','Ventas anteriores USD','Crec. pedidos','Crec. ventas'],{2:USD,3:PCT,4:PCT,5:USD,7:USD,8:PCT,9:PCT}),
  'Evolución':(['Período','Pedidos WhatsApp','WhatsApp USD','Pedidos PayPhone','PayPhone USD','Pedidos totales','Total USD'],{2:USD,4:USD,6:USD}),
  'Productos':(['Producto','Presentaciones vendidas','Ventas USD','Cant. WhatsApp','WhatsApp USD','Cant. PayPhone','PayPhone USD'],{2:USD,4:USD,6:USD}),
- 'Pedidos':(['Confirmación (Ecuador)','Pedido','Canal','Subtotal USD','Descuento USD','Total USD'],{0:DT,3:USD,4:USD,5:USD}),
+ 'Pedidos':(['Confirmación (Ecuador)','Pedido','Canal','Subtotal USD','Descuento USD','Total USD','Envío USD'],{0:DT,3:USD,4:USD,5:USD,6:USD}),
  'Ventas':(['Confirmación (Ecuador)','Pedido','Canal','Producto al vender','Presentación','Cantidad','Precio unitario USD','Antes de descuento USD','Venta con descuento USD','Cantidad base','Unidad'],{0:DT,6:USD,7:USD,8:USD}),
  'Inventario':(['Producto','Categoría','Presentaciones','Unidad','Presentaciones vendidas','Cantidad base vendida','Saldo disponible al corte'],{}),
  'Devoluciones':(['Fecha del movimiento','Pedido','Canal','Movimiento','Importe de la orden USD'],{0:DT,4:USD})}

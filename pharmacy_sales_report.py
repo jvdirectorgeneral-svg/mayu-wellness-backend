@@ -97,9 +97,10 @@ def build(db, since=None, until=None, clock=None):
             continue
         channels[chan][0]+=1;channels[chan][1]+=total
         ti=0 if chan=='WhatsApp' else 2; trend[od.strftime(fmt)][ti]+=1; trend[od.strftime(fmt)][ti+1]+=total
-        summaries.append([when,o.order_code,chan,cents(o.subtotal)/100,cents(o.discount_amount)/100,total/100])
+        shipping = (raw.get("marketplace") or {}).get("shipping_fee") or 0
+        summaries.append([when,o.order_code,chan,cents(o.subtotal)/100,cents(o.discount_amount)/100,total/100,shipping])
         items=sorted(o.items,key=lambda x:x.id)
-        amounts=allocate(total,[cents(x.total_snapshot) for x in items])
+        amounts=allocate(total-cents(shipping),[cents(x.total_snapshot) for x in items])
         for it,amount in zip(items,amounts):
             key,size,pres=productmeta.get(it.product_id,(('histórico',it.product_id),None,'—'))
             info=inventory.get(key); name=info['name'] if info else it.product_name_snapshot

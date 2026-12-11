@@ -40,11 +40,13 @@ class ManualPayments(unittest.TestCase):
         self.mail_card=self.enterContext(patch.object(pay,"notify_pharmacy_purchase_confirmed"))
 
     def wa(self, owner=True):
-        result = market.create_marketplace_order(market.MarketplaceOrderCreate(checkout_privacy_version=VERSION,
+        result = market.create_marketplace_order(market.MarketplaceOrderCreate(checkout_privacy_version=VERSION, checkout_total_cents=1000,
             items=[{"product_id":1,"quantity":2}],customer_name="Prueba",customer_phone="000",
             customer_email="demo@example.invalid"), self.db, self.buyer if owner else None)
         row = self.db.get(models.MarketplaceOrder, result["order"]["id"])
         self.assertEqual(json.loads(row.raw_payment_payload)["marketplace"]["checkout_privacy"]["version"], VERSION)
+        self.assertEqual((row.total, result["order"]["shipping_fee"]), (10, 4))
+        self.assertIn("Envío: $4.00 USD", row.whatsapp_message)
         return result["order"]["id"]
 
     def act(self, id, state, **kw):
@@ -113,9 +115,10 @@ class ManualPayments(unittest.TestCase):
         with patch.object(pay,"payphone_headers"), patch.object(pay,"PAYPHONE_STORE_ID","fake"), patch.object(
               pay,"send_pharmacy_order_received_email"), patch.object(pay,"send_pharmacy_payphone_request_alert"), patch.object(
               pay,"resolve_marketplace_buyer_user",return_value=SimpleNamespace(id=8,name="Demo",phone="000",email="demo@example.invalid")):
-            cart=pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(checkout_privacy_version=VERSION, buyer_name="Demo",
+            cart=pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(checkout_privacy_version=VERSION, checkout_total_cents=1000, buyer_name="Demo",
                  buyer_phone="000",buyer_email="demo@example.invalid",items=[{"product_id":1,"quantity":2}]),self.db,buyer_account_id=8)
         self.team_card.assert_called_once()
+        self.assertEqual((cart["shipping_fee"], cart["amount"]), (4, 10))
         ref=cart["clientTransactionId"]
         p=self.db.get(models.MembershipPayment,cart["payment_id"])
         with patch.object(pay,"create_payphone_link",return_value={"link":"https://example.invalid/pay"}):
@@ -134,7 +137,7 @@ class ManualPayments(unittest.TestCase):
             pay.admin_confirm_pharmacy_payphone_payment(p.id,self.db,self.stockroom)
         for _ in range(2): pay.admin_confirm_pharmacy_payphone_payment(p.id,self.db,self.admin)
         o=self.db.query(models.MarketplaceOrder).one()
-        self.assertEqual((o.status,o.total,o.buyer_account_id,self.stock()),("admin_approved",6,8,13))
+        self.assertEqual((o.status,o.total,o.buyer_account_id,self.stock()),("admin_approved",10,8,13))
         self.mail_card.assert_called_once()
         self.team_card.assert_called_once()
         self.assertEqual(json.loads(o.raw_payment_payload)["marketplace"]["checkout_privacy"]["version"], VERSION)

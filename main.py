@@ -50,6 +50,8 @@ with engine.begin() as connection:
     for statement in (
         "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS catalog_key VARCHAR",
         "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS opening_reference INTEGER",
+        "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS packaged_product_id INTEGER",
+        "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS legacy_amount_per_package INTEGER",
         "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS count_revision INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE marketplace_stock_presentations ADD COLUMN IF NOT EXISTS first_count_revision INTEGER",
         "CREATE UNIQUE INDEX IF NOT EXISTS ix_marketplace_stock_pools_catalog_key ON marketplace_stock_pools(catalog_key)",

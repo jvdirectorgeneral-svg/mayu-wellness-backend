@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.serialization import (
     pkcs12,
 )
 from sqlalchemy.exc import SQLAlchemyError
+from pharmacy_billing import merchandise_total
 from sqlalchemy.orm import Session
 
 from auth import (
@@ -736,7 +737,7 @@ def credit_marketplace_order_if_paid(db: Session, order, sync_wallet: bool = Tru
     card, transaction, created = credit_purchase(
         db,
         customer.id,
-        getattr(order, "total", 0) or 0,
+        merchandise_total(order),
         "marketplace_online",
         reference=f"marketplace:{order.order_code}",
         marketplace_order_id=order.id,

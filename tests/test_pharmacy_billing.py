@@ -13,10 +13,24 @@ import models
 import marketplace
 import marketplace_paypal
 from routers import payphone
-from pharmacy_billing import FIELDS, pharmacy_amounts, validate_pharmacy_billing
+from pharmacy_billing import FIELDS, pharmacy_amounts, pharmacy_shipping, validate_pharmacy_billing
 
 
 class PharmacyBillingTests(unittest.TestCase):
+    def test_shipping_uses_discounted_product_total(self):
+        for gross, discount, cents, expected_fee in (
+            (11.50, 0, 1550, 4), (19.99, 0, 2399, 4), (20, 0, 2000, 0),
+            (23, 0, 2300, 0), (20, 10, 2200, 4), (22.22, 10, 2000, 0),
+        ):
+            net = pharmacy_amounts(gross, discount)[1]
+            with self.subTest(gross=gross, discount=discount):
+                self.assertEqual(pharmacy_shipping(net, cents), (expected_fee, cents / 100))
+        for stale in (None, 1150, 1549):
+            with self.assertRaises(HTTPException) as error:
+                pharmacy_shipping(11.50, stale)
+            self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(pharmacy_shipping(20, None), (0, 20))
+
     def test_cent_boundary_and_required_values(self):
         empty = SimpleNamespace()
         for total in (49.99, 50, pharmacy_amounts(55.56, 10)[1]):

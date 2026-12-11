@@ -6,9 +6,9 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from database import Base
-from marketplace import (check_inventory, get_admin_products, inventory_stock, BulkStockInput,
+from marketplace import (check_inventory, get_admin_products, inventory_stock, product_to_dict, BulkStockInput,
                          set_bulk_stock_balances)
-from pharmacy_stock_catalog import reconcile, family, Pool, Product, Variant
+from pharmacy_stock_catalog import migrate_packaged_blends, reconcile, family, Pool, Product, Variant
 from pharmacy_stock_release import restore_pharmacy_reservation
 import models
 
@@ -33,6 +33,54 @@ class CatalogTests(unittest.TestCase):
     def count(self,p,n,old=None):
         set_bulk_stock_balances(BulkStockInput(changes=[dict(id=p.stock_presentation.pool_id,
              kind='pool',expected=old,balance=n)]),self.db,self.admin)
+
+    def test_sealed_blends_are_individual_products_and_old_reservations_return_packages(self):
+        self.db.add(models.MarketplaceCategory(id=9,name="Mezclas de aceites esenciales"))
+        blend = self.p("Sinusitis Plus", "10 ml", 9, stock=0)
+        old = Pool(name="Sinusitis Plus", unit="ml", balance=50)
+        self.db.add(old)
+        self.db.flush()
+        blend.stock_presentation = Variant(pool_id=old.id, amount=10)
+        self.db.commit()
+        legacy = check_inventory(self.db, [(blend, 2)], consume=True)
+        self.db.commit()
+        migrate_packaged_blends(self.db, balances_were_units=False)
+        reconcile(self.db)
+        self.db.commit()
+        self.assertEqual(inventory_stock(blend), 3)
+        self.assertIsNone(blend.stock_presentation)
+        self.assertEqual(product_to_dict(blend)["presentation"], "1 unidad de 10 ml")
+        self.assertEqual(product_to_dict(blend, admin=True)["presentation"], "10 ml")
+        restore_pharmacy_reservation(self.db, dict(inventory_reserved=True, inventory_debits=legacy))
+        self.db.commit()
+        self.assertEqual(inventory_stock(blend), 5)
+        after = check_inventory(self.db, [(blend, 2)], consume=True)
+        self.assertEqual(after, [dict(kind="product", id=blend.id, amount=2, unit="unit")])
+        self.db.commit()
+        self.assertEqual(inventory_stock(blend), 3)
+        with self.assertRaises(HTTPException):
+            set_bulk_stock_balances(BulkStockInput(changes=[dict(kind="pool", id=old.id,expected=30,balance=40)]), self.db,self.admin)
+        set_bulk_stock_balances(BulkStockInput(changes=[dict(kind="product", id=blend.id,expected=3,balance=17)]), self.db,self.admin)
+        migrate_packaged_blends(self.db, balances_were_units=False)
+        self.assertEqual(inventory_stock(blend), 17)
+        new = self.p("Otra mezcla", "10 ml", 9, stock=8)
+        oil = self.p("Lavanda", "10 ml", 1)
+        reconcile(self.db)
+        self.db.commit()
+        self.assertIsNone(new.stock_presentation)
+        self.assertEqual(oil.stock_presentation.pool.unit, "ml")
+
+    def test_blend_count_entered_as_packages_keeps_exact_count(self):
+        self.db.add(models.MarketplaceCategory(id=9,name="Mezclas de aceites esenciales"))
+        blend = self.p("Juntiva", "10 ml", 9, stock=0)
+        pool = Pool(name="Juntiva", unit="ml", balance=7)
+        self.db.add(pool)
+        self.db.flush()
+        blend.stock_presentation = Variant(pool_id=pool.id, amount=10)
+        self.db.commit()
+        migrate_packaged_blends(self.db, balances_were_units=True)
+        self.db.commit()
+        self.assertEqual(inventory_stock(blend), 7)
 
     def test_counts_remain_available_until_validated_and_then_shared(self):
         a,b,c=[self.p('D3 Plus 10,000 UI', f'{size} cáp',3) for size in (30,60,90)]

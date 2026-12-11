@@ -16,7 +16,14 @@ def normalize(s):
     return " ".join(unicodedata.normalize("NFC", s or "").casefold().split())
 
 
+def is_oil_blend(product):
+    return bool(product.category_rel and normalize(product.category_rel.name) == "mezclas de aceites esenciales")
+
+
 def family(product):
+    if is_oil_blend(product):
+        # The ml on the label describe the sealed package, not its inventory unit.
+        return None
     label = normalize(product.presentation)
     match = re.fullmatch(r"([1-9]\d{0,8})\s*(c[áa]p(?:s(?:ulas?)?)?|gr(?:amos?)?|g|ml|mililitros?)\.?", label)
     if not match:
@@ -79,6 +86,29 @@ def reconcile(db, only_key=None, new_id=None):
             revision = (pool.count_revision + 1 if pool.catalog_key is None and product.id != new_id else None)
             product.stock_presentation = Variant(pool_id=pool.id, amount=amount, first_count_revision=revision)
         db.flush()
+
+
+def migrate_packaged_blends(db, *, balances_were_units):
+    """Retire single-product measured pools. Their original balances remain auditable."""
+    catalog_lock(db)
+    rows = (db.query(Product).join(Product.category_rel)
+            .options(selectinload(Product.stock_presentation).selectinload(Variant.pool))
+            .filter(models.MarketplaceCategory.name.ilike("mezclas de aceites esenciales"))
+            .order_by(Product.id).with_for_update(of=Product).all())
+    for product in rows:
+        link = product.stock_presentation
+        if link is None:
+            continue
+        pool = db.query(Pool).filter_by(id=link.pool_id).with_for_update().populate_existing().one()
+        if pool.unit not in {"ml", "unit"} or link.amount < 1 or db.query(Variant).filter_by(pool_id=pool.id).count() != 1:
+            raise ValueError(f"Se requiere un conteo individual para el saldo compartido {pool.id}")
+        if pool.balance is not None and not uses_legacy(link, pool):
+            product.stock = pool.balance if balances_were_units else pool.balance // link.amount
+        pool.packaged_product_id = product.id
+        pool.legacy_amount_per_package = link.amount
+        db.delete(link)
+        db.flush()
+        db.expire(product, ["stock_presentation"])
 
 
 def uses_legacy(variant, pool):

@@ -1,5 +1,6 @@
 """Rules for invoicing pharmacy purchases in USD."""
 from decimal import Decimal, ROUND_HALF_UP
+import json
 import re
 
 from fastapi import HTTPException
@@ -19,6 +20,37 @@ def pharmacy_amounts(subtotal, percent):
     gross = Decimal(str(subtotal)).quantize(CENT, rounding=ROUND_HALF_UP)
     discount = (gross * Decimal(str(percent)) / 100).quantize(CENT, rounding=ROUND_HALF_UP)
     return float(discount), float(gross - discount)
+
+
+def pharmacy_shipping(net, checkout_total_cents):
+    """Quote a nonempty pharmacy cart and check the total the customer saw."""
+    goods_cents = int(Decimal(str(net)).quantize(CENT, rounding=ROUND_HALF_UP) * 100)
+    fee_cents = 400 if goods_cents < 2000 else 0
+    total_cents = goods_cents + fee_cents
+    if checkout_total_cents != total_cents and (checkout_total_cents is not None or fee_cents):
+        raise HTTPException(409, "Actualiza el carrito y revisa el total con envío antes de continuar.")
+    return fee_cents / 100, total_cents / 100
+
+
+def order_shipping_fee(order):
+    """Historical orders with no shipping snapshot keep their original amount."""
+    raw = getattr(order, "raw_payment_payload", None)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    marketplace = data.get("marketplace") if isinstance(data, dict) else None
+    return marketplace.get("shipping_fee") if isinstance(marketplace, dict) else None
+
+
+def merchandise_total(order):
+    return round(float(order.total or 0) - (order_shipping_fee(order) or 0), 2)
+
+
+def shipping_label(fee):
+    return "Gratis" if fee == 0 else f"${fee:.2f} USD"
 
 
 def validate_pharmacy_billing(total, payload):

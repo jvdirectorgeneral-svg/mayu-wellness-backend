@@ -495,7 +495,7 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
     doctor_prescriber_identifier = marketplace.get("doctor_prescriber_identifier")
     discount_percent = float(marketplace.get("discount_percent") or 0)
     discount_amount = float(marketplace.get("discount_amount") or 0)
-    total = round(subtotal - discount_amount, 2)
+    total = round(subtotal - discount_amount + (marketplace.get("shipping_fee") or 0), 2)
 
     payment_provider = (getattr(payment, "provider", None) or "paypal").strip() or "paypal"
     payment_reference = (
