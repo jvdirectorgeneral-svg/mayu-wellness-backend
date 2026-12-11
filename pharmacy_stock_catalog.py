@@ -2,6 +2,7 @@
 from collections import defaultdict
 from hashlib import sha256
 import json
+import logging
 import re
 import unicodedata
 
@@ -88,7 +89,7 @@ def reconcile(db, only_key=None, new_id=None):
         db.flush()
 
 
-def migrate_packaged_blends(db, *, balances_were_units):
+def migrate_packaged_blends(db):
     """Retire single-product measured pools. Their original balances remain auditable."""
     catalog_lock(db)
     rows = (db.query(Product).join(Product.category_rel)
@@ -101,9 +102,11 @@ def migrate_packaged_blends(db, *, balances_were_units):
             continue
         pool = db.query(Pool).filter_by(id=link.pool_id).with_for_update().populate_existing().one()
         if pool.unit not in {"ml", "unit"} or link.amount < 1 or db.query(Variant).filter_by(pool_id=pool.id).count() != 1:
-            raise ValueError(f"Se requiere un conteo individual para el saldo compartido {pool.id}")
+            logging.getLogger(__name__).warning("El saldo %s requiere separar las existencias por producto", pool.id)
+            continue
         if pool.balance is not None and not uses_legacy(link, pool):
-            product.stock = pool.balance if balances_were_units else pool.balance // link.amount
+            # Farmacia entered finished packages in these formerly ml-labelled rows.
+            product.stock = pool.balance
         pool.packaged_product_id = product.id
         pool.legacy_amount_per_package = link.amount
         db.delete(link)

@@ -358,6 +358,8 @@ def product_to_dict(product: models.MarketplaceProduct, *, admin=False, include_
         "category_name": product.category_rel.name if product.category_rel else None,
         "price": product.price,
         "stock": inventory_stock(product),
+        **({"stock_unit": product.stock_presentation.pool.unit if product.stock_presentation else "unit"}
+           if is_oil_blend(product) else {}),
         **({"requires_inventory_setup": is_essential_oil(product) and product.stock_presentation is None} if admin else {}),
         **({"inventory": admin_inventory(product.stock_presentation)}
            if admin and product.stock_presentation else {}),
