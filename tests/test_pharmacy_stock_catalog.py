@@ -73,14 +73,17 @@ class CatalogTests(unittest.TestCase):
     def test_blend_count_entered_as_packages_keeps_exact_count(self):
         self.db.add(models.MarketplaceCategory(id=9,name="Mezclas de aceites esenciales"))
         blend = self.p("Juntiva", "10 ml", 9, stock=0)
-        pool = Pool(name="Juntiva", unit="ml", balance=7)
+        pool = Pool(name="Juntiva", unit="ml", balance=10)
         self.db.add(pool)
         self.db.flush()
         blend.stock_presentation = Variant(pool_id=pool.id, amount=10)
         self.db.commit()
         migrate_packaged_blends(self.db)
         self.db.commit()
-        self.assertEqual(inventory_stock(blend), 7)
+        self.assertEqual(inventory_stock(blend), 10)
+        check_inventory(self.db, [(blend, 2)], consume=True)
+        self.db.commit()
+        self.assertEqual(inventory_stock(blend), 8)
 
     def test_counts_remain_available_until_validated_and_then_shared(self):
         a,b,c=[self.p('D3 Plus 10,000 UI', f'{size} cáp',3) for size in (30,60,90)]
