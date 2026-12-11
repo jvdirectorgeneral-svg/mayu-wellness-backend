@@ -6,24 +6,35 @@ import logging
 import re
 import unicodedata
 
-from sqlalchemy import text
+from sqlalchemy import or_, text
 from sqlalchemy.orm import selectinload
 import models
 
 Pool, Product, Variant = models.MarketplaceStockPool, models.MarketplaceProduct, models.MarketplaceStockPresentation
+
+# Fixed catalogue IDs keep the inventory rule attached when a listing is renamed.
+PACKAGED_SKUS = frozenset({
+    87,   # Urea 10% + Coloidal Antifugyx
+    284,  # Chocomedical
+    285,  # Chocomedical + Melena de León
+    287,  # Cannacutis Care · Belleza radiante
+    288,  # Cannawell · Ungüento tópico
+})
+OIL_BLEND_CATEGORY = "mezclas de aceites esenciales"
 
 
 def normalize(s):
     return " ".join(unicodedata.normalize("NFC", s or "").casefold().split())
 
 
-def is_oil_blend(product):
-    return bool(product.category_rel and normalize(product.category_rel.name) == "mezclas de aceites esenciales")
+def is_packaged_product(product):
+    return product.id in PACKAGED_SKUS or bool(
+        product.category_rel and normalize(product.category_rel.name) == OIL_BLEND_CATEGORY
+    )
 
 
 def family(product):
-    if is_oil_blend(product):
-        # The ml on the label describe the sealed package, not its inventory unit.
+    if is_packaged_product(product):
         return None
     label = normalize(product.presentation)
     match = re.fullmatch(r"([1-9]\d{0,8})\s*(c[áa]p(?:s(?:ulas?)?)?|gr(?:amos?)?|g|ml|mililitros?)\.?", label)
@@ -89,26 +100,27 @@ def reconcile(db, only_key=None, new_id=None):
         db.flush()
 
 
-def migrate_packaged_blends(db):
+def migrate_packaged_products(db):
     """Retire single-product measured pools. Their original balances remain auditable."""
     catalog_lock(db)
-    rows = (db.query(Product).join(Product.category_rel)
+    rows = (db.query(Product).outerjoin(Product.category_rel)
             .options(selectinload(Product.stock_presentation).selectinload(Variant.pool))
-            .filter(models.MarketplaceCategory.name.ilike("mezclas de aceites esenciales"))
+            .filter(or_(Product.id.in_(PACKAGED_SKUS), models.MarketplaceCategory.name.ilike(OIL_BLEND_CATEGORY)))
             .order_by(Product.id).with_for_update(of=Product).all())
     for product in rows:
         link = product.stock_presentation
         if link is None:
             continue
         pool = db.query(Pool).filter_by(id=link.pool_id).with_for_update().populate_existing().one()
-        if pool.unit not in {"ml", "unit"} or link.amount < 1 or db.query(Variant).filter_by(pool_id=pool.id).count() != 1:
+        if pool.unit not in {"g", "ml", "unit"} or link.amount < 1 or db.query(Variant).filter_by(pool_id=pool.id).count() != 1:
             logging.getLogger(__name__).warning("El saldo %s requiere separar las existencias por producto", pool.id)
             continue
-        if pool.balance is not None and not uses_legacy(link, pool):
-            # Farmacia entered finished packages in these formerly ml-labelled rows.
-            product.stock = pool.balance
+        if not uses_legacy(link, pool):
+            # Farmacia entered finished packages in the measured balance field.
+            product.stock = pool.balance if pool.balance is not None else 0
         pool.packaged_product_id = product.id
         pool.legacy_amount_per_package = link.amount
+        pool.catalog_key = None
         db.delete(link)
         db.flush()
         db.expire(product, ["stock_presentation"])

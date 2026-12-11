@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from database import Base
 from marketplace import (check_inventory, get_admin_products, inventory_stock, product_to_dict, BulkStockInput,
                          set_bulk_stock_balances)
-from pharmacy_stock_catalog import migrate_packaged_blends, reconcile, family, Pool, Product, Variant
+from pharmacy_stock_catalog import migrate_packaged_products, reconcile, family, Pool, Product, Variant
 from pharmacy_stock_release import restore_pharmacy_reservation
 import models
 
@@ -44,7 +44,7 @@ class CatalogTests(unittest.TestCase):
         self.db.commit()
         legacy = check_inventory(self.db, [(blend, 2)], consume=True)
         self.db.commit()
-        migrate_packaged_blends(self.db)
+        migrate_packaged_products(self.db)
         reconcile(self.db)
         self.db.commit()
         self.assertEqual(inventory_stock(blend), 30)
@@ -61,7 +61,7 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaises(HTTPException):
             set_bulk_stock_balances(BulkStockInput(changes=[dict(kind="pool", id=old.id,expected=30,balance=40)]), self.db,self.admin)
         set_bulk_stock_balances(BulkStockInput(changes=[dict(kind="product", id=blend.id,expected=30,balance=17)]), self.db,self.admin)
-        migrate_packaged_blends(self.db)
+        migrate_packaged_products(self.db)
         self.assertEqual(inventory_stock(blend), 17)
         new = self.p("Otra mezcla", "10 ml", 9, stock=8)
         oil = self.p("Lavanda", "10 ml", 1)
@@ -78,12 +78,61 @@ class CatalogTests(unittest.TestCase):
         self.db.flush()
         blend.stock_presentation = Variant(pool_id=pool.id, amount=10)
         self.db.commit()
-        migrate_packaged_blends(self.db)
+        migrate_packaged_products(self.db)
         self.db.commit()
         self.assertEqual(inventory_stock(blend), 10)
         check_inventory(self.db, [(blend, 2)], consume=True)
         self.db.commit()
         self.assertEqual(inventory_stock(blend), 8)
+
+    def test_chocolate_and_cosmetics_use_entered_piece_counts(self):
+        self.db.add_all([models.MarketplaceCategory(id=15, name="Alimentos funcionales"),
+                         models.MarketplaceCategory(id=16, name="Cosméticos")])
+        examples = [
+            (284, "Chocomedical", 15, "50 gr", "g", 50, 108),
+            (285, "Chocomedical + Melena de León", 15, "50 gr", "g", 50, 102),
+            (87, "Urea 10% + Coloidal Antifugyx", 16, "50 gr", "g", 50, 0),
+            (287, "Cannacutis Care · Belleza radiante", 16, "30 ml", "ml", 30, 7),
+            (288, "Cannawell · Ungüento tópico", 16, "50 gr", "g", 50, None),
+        ]
+        historical = []
+        for sku, name, cat, size, unit, amount, balance in examples:
+            product = Product(id=sku, name=f"{name} — {size}", presentation=size, category_id=cat, price=5, stock=3)
+            pool = Pool(name=name, unit=unit, balance=balance, catalog_key=str(sku))
+            self.db.add_all([product, pool])
+            self.db.flush()
+            product.stock_presentation = Variant(pool_id=pool.id, amount=amount)
+            if sku in (284, 287):
+                historical.append(dict(kind="pool", id=pool.id, unit=unit, amount=2 * amount))
+        self.db.commit()
+        adjacent = self.p("Otro cosmético a granel", "50 gr", 16)
+        migrate_packaged_products(self.db)
+        reconcile(self.db)
+        self.db.commit()
+        for sku, name, _, size, _, _, balance in examples:
+            product = self.db.get(Product, sku)
+            public = product_to_dict(product)
+            admin = product_to_dict(product, admin=True)
+            self.assertEqual((public["name"], public["presentation"], public["stock_unit"]),
+                             (f"{name} — 1 unidad", "1 unidad", "unit"))
+            self.assertEqual(public["stock"], 3 if balance is None else balance)
+            self.assertEqual((admin["presentation"], admin["stock_unit"]), (size, "unit"))
+            self.assertNotIn("inventory", admin)
+        self.assertEqual(adjacent.stock_presentation.pool.unit, "g")
+        restore_pharmacy_reservation(self.db, dict(inventory_reserved=True, inventory_debits=historical))
+        self.db.commit()
+        chocolate, cosmetic = (self.db.get(Product, sku) for sku in (284, 287))
+        self.assertEqual((chocolate.stock, cosmetic.stock), (110, 9))
+        debits = check_inventory(self.db, [(chocolate, 2), (cosmetic, 1)], consume=True)
+        self.db.commit()
+        self.assertEqual([(d["unit"], d["amount"]) for d in debits], [("unit", 2), ("unit", 1)])
+        migrate_packaged_products(self.db)
+        reconcile(self.db)
+        self.db.commit()
+        self.assertEqual((chocolate.stock, cosmetic.stock), (108, 8))
+        self.assertEqual(self.db.get(Product, 285).stock, 102)
+        with self.assertRaises(HTTPException):
+            check_inventory(self.db, [(self.db.get(Product, 87), 1)], consume=True)
 
     def test_counts_remain_available_until_validated_and_then_shared(self):
         a,b,c=[self.p('D3 Plus 10,000 UI', f'{size} cáp',3) for size in (30,60,90)]

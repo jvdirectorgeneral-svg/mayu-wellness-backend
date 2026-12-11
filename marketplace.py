@@ -9,7 +9,7 @@ from pydantic import StrictInt
 from pharmacy_checkout_privacy import checkout_consent
 from pharmacy_stock_launch import was_test, stock_operation_lock
 from inventory_quantities import InventoryUnit
-from pharmacy_stock_catalog import admin_inventory, catalog_lock, family, is_oil_blend, reconcile, uses_legacy
+from pharmacy_stock_catalog import PACKAGED_SKUS, admin_inventory, catalog_lock, family, is_packaged_product, reconcile, uses_legacy
 from typing import Annotated, Literal, Optional, List
 import json
 import secrets
@@ -309,8 +309,8 @@ def configure_stock_pool(payload: StockPoolInput, db: Session = Depends(get_db),
     ).order_by(models.MarketplaceProduct.id).with_for_update().all()
     if len(products) != len(ids) or any(p.stock_presentation for p in products):
         raise HTTPException(status_code=409, detail="Presentación inexistente o ya vinculada")
-    if any(is_oil_blend(p) for p in products):
-        raise HTTPException(400, "Las mezclas de aceites esenciales usan el stock por unidad de cada producto.")
+    if any(is_packaged_product(p) for p in products):
+        raise HTTPException(400, "Este producto se cuenta por unidad en su propia fila de inventario.")
     if any(is_essential_oil(p) for p in products) and (
         payload.unit != InventoryUnit.ML or any(not is_essential_oil(p) for p in products)
     ):
@@ -336,7 +336,7 @@ def set_stock_balance(pool_id: int, payload: StockBalanceInput, db: Session = De
     if pool is None:
         raise HTTPException(status_code=404, detail="Saldo de inventario no encontrado")
     if pool.packaged_product_id is not None:
-        raise HTTPException(409, "Esta mezcla se cuenta por unidad. Recarga el inventario.")
+        raise HTTPException(409, "Este producto se cuenta por unidad. Recarga el inventario.")
     pool.count_revision += 1
     pool.balance = payload.balance
     db.commit()
@@ -345,12 +345,15 @@ def set_stock_balance(pool_id: int, payload: StockBalanceInput, db: Session = De
 
 def product_to_dict(product: models.MarketplaceProduct, *, admin=False, include_suggested_dose=True):
     name, presentation = product.name, product.presentation
-    if not admin and is_oil_blend(product) and presentation:
-        volume = presentation.strip()
-        if volume.lower().endswith(("ml", "mililitros")):
-            presentation = f"1 unidad de {volume}"
-            if name.endswith(f" — {volume}"):
-                name = name.removesuffix(volume) + presentation
+    packaged = is_packaged_product(product)
+    if not admin and packaged:
+        size = (presentation or "").strip()
+        if product.id in PACKAGED_SKUS:
+            presentation = "1 unidad"
+        elif size.lower().endswith(("ml", "mililitros")):
+            presentation = f"1 unidad de {size}"
+        if size and name.endswith(f" — {size}"):
+            name = name.removesuffix(size) + presentation
     return {
         "id": product.id,
         "name": name,
@@ -359,7 +362,7 @@ def product_to_dict(product: models.MarketplaceProduct, *, admin=False, include_
         "price": product.price,
         "stock": inventory_stock(product),
         **({"stock_unit": product.stock_presentation.pool.unit if product.stock_presentation else "unit"}
-           if is_oil_blend(product) else {}),
+           if packaged else {}),
         **({"requires_inventory_setup": is_essential_oil(product) and product.stock_presentation is None} if admin else {}),
         **({"inventory": admin_inventory(product.stock_presentation)}
            if admin and product.stock_presentation else {}),

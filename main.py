@@ -99,9 +99,9 @@ with engine.begin() as connection:
     ))
 
 
-from pharmacy_stock_catalog import migrate_packaged_blends, reconcile as reconcile_stock_catalog
+from pharmacy_stock_catalog import migrate_packaged_products, reconcile as reconcile_stock_catalog
 with SessionLocal.begin() as db:
-    migrate_packaged_blends(db)
+    migrate_packaged_products(db)
     reconcile_stock_catalog(db)
 
 app = FastAPI(

@@ -37,7 +37,7 @@ def restore_pharmacy_reservation(db, marketplace):
             raise HTTPException(409, error)
         key = (line["kind"], line["id"], line["unit"])
         totals[key] = totals.get(key, 0) + line["amount"]
-    # Translate reservations made before a sealed blend switched to per-item stock.
+    # Translate reservations made before a packaged product switched to per-item stock.
     pool_ids = [i for kind, i, _ in totals if kind == "pool"]
     archived = db.query(models.MarketplaceStockPool).filter(
         models.MarketplaceStockPool.id.in_(pool_ids),
