@@ -99,10 +99,12 @@ with engine.begin() as connection:
     ))
 
 
+from pharmacy_catalog_photos import update_catalog_photos
 from pharmacy_stock_catalog import migrate_packaged_products, reconcile as reconcile_stock_catalog
 with SessionLocal.begin() as db:
     migrate_packaged_products(db)
     reconcile_stock_catalog(db)
+    update_catalog_photos(db)
 
 app = FastAPI(
     title="Mayu Wellness API",
