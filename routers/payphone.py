@@ -16,7 +16,7 @@ from pharmacy_checkout_privacy import checkout_consent
 from pharmacy_billing import BILLING_RULE, pharmacy_amounts, pharmacy_shipping, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException, Form
 from fastapi.responses import RedirectResponse, HTMLResponse, Response
-from pydantic import StrictInt, BaseModel
+from pydantic import Field, StrictInt, BaseModel
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
@@ -186,7 +186,7 @@ class PayphoneMarketplaceCartRequest(BaseModel):
     buyer_name: Optional[str] = None
     buyer_phone: Optional[str] = None
     buyer_email: Optional[str] = None
-    city: Optional[str] = None
+    city: Optional[str] = Field(default=None, description="En farmacia, localidad y provincia de Servientrega. Galápagos requiere coordinación con Mayu.")
     address: Optional[str] = None
     delivery_notes: Optional[str] = None
 
@@ -743,7 +743,7 @@ def build_marketplace_payphone_payment(
     if clean_item_type == "pharmacy":
         discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
         validate_pharmacy_billing(total, payload)
-        shipping_fee, total = pharmacy_shipping(total, payload.checkout_total_cents)
+        shipping_fee, total = pharmacy_shipping(total, payload.checkout_total_cents, payload.city)
     else:
         total = subtotal
 

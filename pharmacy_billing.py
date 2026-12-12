@@ -4,6 +4,7 @@ import json
 import re
 
 from fastapi import HTTPException
+from pharmacy_shipping import destination_fee
 
 BILLING_RULE = "En pedidos de farmacia mayores de USD 50,00 después de descuentos, los datos de facturación son obligatorios."
 FIELDS = {
@@ -22,10 +23,10 @@ def pharmacy_amounts(subtotal, percent):
     return float(discount), float(gross - discount)
 
 
-def pharmacy_shipping(net, checkout_total_cents):
+def pharmacy_shipping(net, checkout_total_cents, city):
     """Quote a nonempty pharmacy cart and check the total the customer saw."""
     goods_cents = int(Decimal(str(net)).quantize(CENT, rounding=ROUND_HALF_UP) * 100)
-    fee_cents = 400 if goods_cents < 2000 else 0
+    fee_cents = destination_fee(city, goods_cents)
     total_cents = goods_cents + fee_cents
     if checkout_total_cents != total_cents and (checkout_total_cents is not None or fee_cents):
         raise HTTPException(409, "Actualiza el carrito y revisa el total con envío antes de continuar.")

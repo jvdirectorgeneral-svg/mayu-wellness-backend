@@ -5,7 +5,7 @@ from pharmacy_billing import (BILLING_RULE, merchandise_total, order_shipping_fe
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session, selectinload
 from pydantic import BaseModel
-from pydantic import StrictInt
+from pydantic import Field, StrictInt
 from pharmacy_checkout_privacy import checkout_consent
 from pharmacy_stock_launch import was_test, stock_operation_lock
 from inventory_quantities import InventoryUnit
@@ -115,7 +115,7 @@ class MarketplaceOrderCreate(BaseModel):
     customer_name: str
     customer_phone: str
     customer_email: Optional[str] = None
-    city: Optional[str] = None
+    city: Optional[str] = Field(default=None, description="En farmacia, localidad y provincia de Servientrega. Galápagos requiere coordinación con Mayu.")
     address: Optional[str] = None
     delivery_notes: Optional[str] = None
 
@@ -1388,7 +1388,7 @@ def create_marketplace_order(
 
     discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
     validate_pharmacy_billing(total, payload)
-    shipping_fee, total = pharmacy_shipping(total, payload.checkout_total_cents)
+    shipping_fee, total = pharmacy_shipping(total, payload.checkout_total_cents, payload.city)
     if payload.payment_method != "whatsapp":
         raise HTTPException(422, "Elige el canal de pago correspondiente.")
     debits = check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)

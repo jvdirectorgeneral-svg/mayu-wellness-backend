@@ -40,7 +40,7 @@ class ManualPayments(unittest.TestCase):
         self.mail_card=self.enterContext(patch.object(pay,"notify_pharmacy_purchase_confirmed"))
 
     def wa(self, owner=True):
-        result = market.create_marketplace_order(market.MarketplaceOrderCreate(checkout_privacy_version=VERSION, checkout_total_cents=1000,
+        result = market.create_marketplace_order(market.MarketplaceOrderCreate(checkout_privacy_version=VERSION, checkout_total_cents=1000, city="Cayambe, Pichincha",
             items=[{"product_id":1,"quantity":2}],customer_name="Prueba",customer_phone="000",
             customer_email="demo@example.invalid"), self.db, self.buyer if owner else None)
         row = self.db.get(models.MarketplaceOrder, result["order"]["id"])
@@ -55,6 +55,25 @@ class ManualPayments(unittest.TestCase):
 
     def stock(self):
         return self.db.get(models.MarketplaceProduct,1).stock
+
+    def test_unavailable_delivery_never_creates_orders_or_consumes_inventory(self):
+        for city in ("Santa Cruz, Galápagos", "Coordinar envío en Galápagos",
+                     "Coordinar envío en Guayas", "Verificar cobertura en Quito, Pichincha"):
+            common = dict(city=city, address="Calle de prueba", checkout_privacy_version=VERSION,
+                          items=[{"product_id": 1, "quantity": 8}], checkout_total_cents=2400)
+            whatsapp = market.MarketplaceOrderCreate(customer_name="Prueba", customer_phone="000", **common)
+            card = pay.PayphoneMarketplaceCartRequest(buyer_name="Prueba", buyer_phone="000", **common)
+            for handler, payload in ((market.create_marketplace_order, whatsapp),
+                                     (pay.build_marketplace_payphone_payment, card)):
+                with self.subTest(city=city, channel=handler.__name__), self.assertRaises(HTTPException) as exc:
+                    handler(payload, self.db)
+                self.assertEqual(exc.exception.status_code, 422)
+                self.assertIn("WhatsApp", exc.exception.detail)
+        self.assertEqual(self.stock(), 15)
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(), 0)
+        self.assertEqual(self.db.query(models.MembershipPayment).count(), 0)
+        self.team_wa.assert_not_called()
+        self.team_card.assert_not_called()
 
     def test_test_order_cancellation_never_credits_new_physical_inventory(self):
         from sqlalchemy import text
@@ -115,7 +134,7 @@ class ManualPayments(unittest.TestCase):
         with patch.object(pay,"payphone_headers"), patch.object(pay,"PAYPHONE_STORE_ID","fake"), patch.object(
               pay,"send_pharmacy_order_received_email"), patch.object(pay,"send_pharmacy_payphone_request_alert"), patch.object(
               pay,"resolve_marketplace_buyer_user",return_value=SimpleNamespace(id=8,name="Demo",phone="000",email="demo@example.invalid")):
-            cart=pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(checkout_privacy_version=VERSION, checkout_total_cents=1000, buyer_name="Demo",
+            cart=pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(checkout_privacy_version=VERSION, checkout_total_cents=1000, city="Cayambe, Pichincha", buyer_name="Demo",
                  buyer_phone="000",buyer_email="demo@example.invalid",items=[{"product_id":1,"quantity":2}]),self.db,buyer_account_id=8)
         self.team_card.assert_called_once()
         self.assertEqual((cart["shipping_fee"], cart["amount"]), (4, 10))

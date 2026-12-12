@@ -24,12 +24,25 @@ class PharmacyBillingTests(unittest.TestCase):
         ):
             net = pharmacy_amounts(gross, discount)[1]
             with self.subTest(gross=gross, discount=discount):
-                self.assertEqual(pharmacy_shipping(net, cents), (expected_fee, cents / 100))
+                self.assertEqual(pharmacy_shipping(net, cents, "Cayambe, Pichincha"), (expected_fee, cents / 100))
         for stale in (None, 1150, 1549):
             with self.assertRaises(HTTPException) as error:
-                pharmacy_shipping(11.50, stale)
+                pharmacy_shipping(11.50, stale, "Cayambe, Pichincha")
             self.assertEqual(error.exception.status_code, 409)
-        self.assertEqual(pharmacy_shipping(20, None), (0, 20))
+        self.assertEqual(pharmacy_shipping(20, None, "Cayambe, Pichincha"), (0, 20))
+
+    def test_coverage_precedes_the_free_shipping_rule(self):
+        for city, fee in (("Quito, Pichincha", 3), ("Cumbaya, Pichincha", 3),
+                          ("Puerto Quito, Pichincha", 4), ("Guayaquil, Guayas", 5)):
+            for net, expected in ((19.99, fee), (20, 0)):
+                cents = round((net + expected) * 100)
+                self.assertEqual(pharmacy_shipping(net, cents, city), (expected, cents / 100))
+        for city in (None, "", "Localidad sin cobertura", "Quito, Guayas",
+                     "Santa Cruz, Galápagos", "San Cristobal, Galápagos"):
+            for net in (10, 20, 100):
+                with self.assertRaises(HTTPException) as error:
+                    pharmacy_shipping(net, int(net * 100), city)
+                self.assertEqual(error.exception.status_code, 422)
 
     def test_cent_boundary_and_required_values(self):
         empty = SimpleNamespace()
