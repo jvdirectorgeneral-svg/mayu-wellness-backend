@@ -8,6 +8,7 @@ from sqlalchemy import text
 def update_catalog_photos(db):
     _replace_photos(db, "pharmacy_white_product_photos_20261211", "pharmacy_white_photos.json")
     _replace_photos(db, "pharmacy_hd_product_photos_20261211", "pharmacy_hd_photos.json")
+    _replace_photos(db, "pharmacy_studio_jars_20261211", "pharmacy_studio_jars.json")
 
 
 def _replace_photos(db, key, filename):
