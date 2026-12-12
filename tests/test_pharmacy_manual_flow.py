@@ -56,6 +56,43 @@ class ManualPayments(unittest.TestCase):
     def stock(self):
         return self.db.get(models.MarketplaceProduct,1).stock
 
+    def test_holiday_prices_match_both_channels_and_survive_manual_confirmation(self):
+        from pharmacy_offers import CHRISTMAS
+        for sku, price in [(284, 4.57), (285, 4.5), (282, 37.01)]:
+            self.db.add(models.MarketplaceProduct(id=sku, name=f"Prueba {sku}", category_id=2, price=price, stock=25))
+        self.db.commit()
+        for module in (market, pay):
+            self.enterContext(patch.object(module, "active_offers", return_value=CHRISTMAS))
+            self.enterContext(patch.object(module, "validate_member_discount_code", return_value={
+                "discount_code":"TEST","discount_percent":10,"user":self.buyer}))
+        common = dict(checkout_privacy_version=VERSION, checkout_total_cents=3911, discount_code="TEST",
+            city="Cayambe, Pichincha", items=[{"product_id":284,"quantity":2},
+            {"product_id":282,"quantity":1},{"product_id":284,"quantity":2}])
+        result = market.create_marketplace_order(market.MarketplaceOrderCreate(
+            customer_name="Prueba",customer_phone="000",**common), self.db, self.buyer)
+        whatsapp = self.db.get(models.MarketplaceOrder, result["order"]["id"])
+        self.assertEqual((whatsapp.total,whatsapp.subtotal,whatsapp.discount_amount),(39.11,39.57,0.46))
+        self.assertIn("$14.57 USD",whatsapp.whatsapp_message)
+        with patch.object(pay,"payphone_headers"), patch.object(pay,"PAYPHONE_STORE_ID","fake"), patch.object(
+                pay,"send_pharmacy_order_received_email"), patch.object(pay,"send_pharmacy_payphone_request_alert"), patch.object(
+                pay,"resolve_marketplace_buyer_user",return_value=SimpleNamespace(id=8,name="Demo",phone="000",email="demo@example.invalid")):
+            cart=pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(
+                buyer_name="Prueba",buyer_phone="000",**common), self.db,buyer_account_id=8)
+        self.assertEqual(cart["amount"],39.11)
+        with patch.object(pay,"create_payphone_link",return_value={"link":"https://example.invalid/pay"}):
+            pay.start_pharmacy_reservation(cart["payment_id"],cart["payment_url"].split("#")[1],self.db)
+        self.db.get(models.MarketplaceProduct,284).price=8
+        self.db.commit()
+        with patch.object(fulfillment,"credit_marketplace_order_if_paid",return_value=None):
+            pay.admin_confirm_pharmacy_payphone_payment(cart["payment_id"],self.db,self.admin)
+        card=self.db.query(models.MarketplaceOrder).filter_by(payment_method="payphone").one()
+        self.assertEqual((card.subtotal, card.total, card.discount_amount),(39.57,39.11,0.46))
+        for order in [card,whatsapp]:
+            self.assertEqual(sorted(i.total_snapshot for i in order.items),[14.57,25])
+            self.assertEqual(json.loads(order.raw_payment_payload)["marketplace"]["offer_cents"],{"282":2500,"284":1000})
+        self.assertEqual(self.db.get(models.MarketplaceProduct,284).stock,17)
+        self.assertEqual(self.db.get(models.MarketplaceProduct,282).stock,23)
+
     def test_unavailable_delivery_never_creates_orders_or_consumes_inventory(self):
         for city in ("Santa Cruz, Galápagos", "Coordinar envío en Galápagos",
                      "Coordinar envío en Guayas", "Verificar cobertura en Quito, Pichincha"):

@@ -17,9 +17,10 @@ FIELDS = {
 CENT = Decimal("0.01")
 
 
-def pharmacy_amounts(subtotal, percent):
+def pharmacy_amounts(subtotal, percent, *, locked_cents=0):
     gross = Decimal(str(subtotal)).quantize(CENT, rounding=ROUND_HALF_UP)
-    discount = (gross * Decimal(str(percent)) / 100).quantize(CENT, rounding=ROUND_HALF_UP)
+    eligible = gross - Decimal(locked_cents) / 100
+    discount = (eligible * Decimal(str(percent)) / 100).quantize(CENT, rounding=ROUND_HALF_UP)
     return float(discount), float(gross - discount)
 
 

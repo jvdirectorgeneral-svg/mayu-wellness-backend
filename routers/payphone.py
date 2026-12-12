@@ -13,6 +13,7 @@ from typing import Annotated, Optional, Literal, List
 
 import requests
 from pharmacy_checkout_privacy import checkout_consent
+from pharmacy_offers import active_offers, price_line, quantities
 from pharmacy_billing import BILLING_RULE, pharmacy_amounts, pharmacy_shipping, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException, Form
 from fastapi.responses import RedirectResponse, HTMLResponse, Response
@@ -665,29 +666,33 @@ def build_marketplace_payphone_payment(
     items_data = []
     inventory_lines = []
 
-    for item in payload.items:
-        if item.quantity <= 0:
+    offers = active_offers()
+    locked_by_product = {}
+    cart_lines = (quantities(payload.items) if clean_item_type == "pharmacy"
+                  else ((row.product_id, row.quantity) for row in payload.items))
+    for product_id, quantity in cart_lines:
+        if quantity <= 0:
             raise HTTPException(status_code=400, detail="La cantidad debe ser mayor a cero")
 
         if clean_item_type == "education":
             resource = (
                 db.query(models.EducationResource)
-                .filter(models.EducationResource.id == item.product_id)
+                .filter(models.EducationResource.id == product_id)
                 .filter(models.EducationResource.active == True)
                 .first()
             )
 
             if not resource:
-                raise HTTPException(status_code=404, detail=f"Contenido educativo {item.product_id} no encontrado")
+                raise HTTPException(status_code=404, detail=f"Contenido educativo {product_id} no encontrado")
 
             unit_price = float(resource.price or 0)
-            line_total = round(unit_price * item.quantity, 2)
+            line_total = round(unit_price * quantity, 2)
             subtotal += line_total
 
             items_data.append({
                 "resource_id": resource.id,
                 "title": resource.title,
-                "quantity": item.quantity,
+                "quantity": quantity,
                 "unit_price": unit_price,
                 "total": line_total,
             })
@@ -695,24 +700,25 @@ def build_marketplace_payphone_payment(
 
         product = (
             db.query(models.MarketplaceProduct)
-            .filter(models.MarketplaceProduct.id == item.product_id)
+            .filter(models.MarketplaceProduct.id == product_id)
             .filter(models.MarketplaceProduct.active == True)
             .first()
         )
 
         if not product:
-            raise HTTPException(status_code=404, detail=f"Producto {item.product_id} no encontrado")
+            raise HTTPException(status_code=404, detail=f"Producto {product_id} no encontrado")
 
-        inventory_lines.append((product, item.quantity))
+        inventory_lines.append((product, quantity))
 
-        unit_price = float(product.price or 0)
-        line_total = round(unit_price * item.quantity, 2)
+        unit_price, line_total, locked = price_line(product, quantity, offers)
+        if locked:
+            locked_by_product[str(product_id)] = locked
         subtotal += line_total
 
         items_data.append({
             "product_id": product.id,
             "title": product.name,
-            "quantity": item.quantity,
+            "quantity": quantity,
             "unit_price": unit_price,
             "total": line_total,
         })
@@ -741,7 +747,7 @@ def build_marketplace_payphone_payment(
         discount_percent = discount_info["discount_percent"]
 
     if clean_item_type == "pharmacy":
-        discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
+        discount_amount, total = pharmacy_amounts(subtotal, discount_percent, locked_cents=sum(locked_by_product.values()))
         validate_pharmacy_billing(total, payload)
         shipping_fee, total = pharmacy_shipping(total, payload.checkout_total_cents, payload.city)
     else:
@@ -811,7 +817,7 @@ def build_marketplace_payphone_payment(
             "marketplace": {
                 "item_type": clean_item_type,
                 "inventory_reserved": reserved,
-                **({"checkout_privacy": consent, "shipping_fee": shipping_fee} if reserved else {}),
+                **({"checkout_privacy": consent, "shipping_fee": shipping_fee, "offer_cents": locked_by_product} if reserved else {}),
                 "buyer_account_id": buyer_account_id if reserved else None,
                 "inventory_debits": inventory_debits,
                 "items": [

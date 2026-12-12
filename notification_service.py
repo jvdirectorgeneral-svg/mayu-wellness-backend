@@ -131,11 +131,15 @@ def safe_send_push_to_roles(
 def _order_items_html(order: models.MarketplaceOrder) -> str:
     rows = []
     for item in order.items:
+        unit_price = float(item.unit_price_snapshot or 0)
+        price_text = f"${unit_price:.2f}"
+        if round(unit_price * item.quantity, 2) != round(float(item.total_snapshot or 0), 2):
+            price_text += " por unidad suelta · oferta aplicada al total"
         rows.append(
             "<tr>"
             f"<td>{html.escape(item.product_name_snapshot)}</td>"
             f"<td>{item.quantity}</td>"
-            f"<td>${float(item.unit_price_snapshot or 0):.2f}</td>"
+            f"<td>{price_text}</td>"
             f"<td>${float(item.total_snapshot or 0):.2f}</td>"
             "</tr>"
         )
@@ -222,7 +226,9 @@ def send_pharmacy_order_received_email(
             "<li><strong>Tarjeta de puntos Mayu:</strong> los puntos se acreditan "
             "cuando Farmacia confirma el pago.</li>"
         )
-    if wellness_code:
+    if wellness_code and not discount_amount:
+        benefit_rows.append("<li>Socio Mayu Wellness Club. Se mantuvieron los precios finales de los productos.</li>")
+    elif wellness_code:
         benefit_rows.append(
             f"<li><strong>Socio Mayu Wellness Club:</strong> descuento del 10% "
             f"aplicado (${float(discount_amount or 0):.2f} USD).</li>"

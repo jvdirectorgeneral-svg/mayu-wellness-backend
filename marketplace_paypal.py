@@ -476,6 +476,8 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
 
         unit_price = float(item["unit_price"] if payment.provider == "payphone" and item.get("unit_price") is not None else product.price or 0)
         line_total = round(unit_price * quantity, 2)
+        if payment.provider == "payphone" and item.get("total") is not None:
+            line_total = float(item["total"])
         subtotal += line_total
 
         order_items_data.append({

@@ -1,5 +1,6 @@
 from fastapi.responses import FileResponse
 from marketplace_email_style import EMAIL_FONT_DIR, marketplace_email
+from pharmacy_offers import active_offers, catalog_offer, quantities, price_line
 from pharmacy_billing import (BILLING_RULE, merchandise_total, order_shipping_fee, pharmacy_amounts,
                               pharmacy_shipping, shipping_label, validate_pharmacy_billing)
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
@@ -360,6 +361,7 @@ def product_to_dict(product: models.MarketplaceProduct, *, admin=False, include_
         "category_id": product.category_id,
         "category_name": product.category_rel.name if product.category_rel else None,
         "price": product.price,
+        **({} if admin else catalog_offer(product.id)),
         "stock": inventory_stock(product),
         **({"stock_unit": product.stock_presentation.pool.unit if product.stock_presentation else "unit"}
            if packaged else {}),
@@ -1345,27 +1347,29 @@ def create_marketplace_order(
     subtotal = 0.0
     order_items_data = []
 
-    for item in payload.items:
-        if item.quantity <= 0:
-            raise HTTPException(status_code=400, detail="La cantidad debe ser mayor a cero")
-
+    offers = active_offers()
+    locked_by_product = {}
+    for product_id, quantity in quantities(payload.items):
         product = (
             db.query(models.MarketplaceProduct)
-            .filter(models.MarketplaceProduct.id == item.product_id)
+            .filter(models.MarketplaceProduct.id == product_id)
             .filter(models.MarketplaceProduct.active == True)
             .first()
         )
 
         if not product:
-            raise HTTPException(status_code=404, detail=f"Producto {item.product_id} no encontrado")
+            raise HTTPException(status_code=404, detail=f"Producto {product_id} no encontrado")
 
-        line_total = float(product.price) * int(item.quantity)
+        unit_price, line_total, locked = price_line(product, quantity, offers)
+        if locked:
+            locked_by_product[str(product_id)] = locked
         subtotal += line_total
 
         order_items_data.append(
             {
                 "product": product,
-                "quantity": item.quantity,
+                "unit_price": unit_price,
+                "quantity": quantity,
                 "line_total": line_total,
             }
         )
@@ -1386,7 +1390,7 @@ def create_marketplace_order(
         discount_percent = discount_info["discount_percent"]
         user_id = discount_info["user"].id
 
-    discount_amount, total = pharmacy_amounts(subtotal, discount_percent)
+    discount_amount, total = pharmacy_amounts(subtotal, discount_percent, locked_cents=sum(locked_by_product.values()))
     validate_pharmacy_billing(total, payload)
     shipping_fee, total = pharmacy_shipping(total, payload.checkout_total_cents, payload.city)
     if payload.payment_method != "whatsapp":
@@ -1396,7 +1400,7 @@ def create_marketplace_order(
     order = models.MarketplaceOrder(
         order_code=generate_order_code(),
         buyer_account_id=buyer.id if buyer else None,
-        raw_payment_payload=json.dumps({"marketplace":{"inventory_reserved":True,"inventory_debits":debits,"checkout_privacy":consent,"shipping_fee":shipping_fee}}),
+        raw_payment_payload=json.dumps({"marketplace":{"inventory_reserved":True,"inventory_debits":debits,"checkout_privacy":consent,"shipping_fee":shipping_fee,"offer_cents":locked_by_product}}),
         user_id=user_id,
         customer_name=customer_name,
         customer_phone=customer_phone,
@@ -1446,7 +1450,7 @@ def create_marketplace_order(
             order_id=order.id,
             product_id=product.id,
             product_name_snapshot=product.name,
-            unit_price_snapshot=product.price,
+            unit_price_snapshot=item_data["unit_price"],
             quantity=quantity,
             total_snapshot=round(line_total, 2),
         )
