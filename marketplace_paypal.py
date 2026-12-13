@@ -11,6 +11,7 @@ import string
 import uuid
 
 import resend
+from pharmacy_shipping import validate_shipping_channel
 from pharmacy_billing import BILLING_RULE, pharmacy_amounts, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -1010,6 +1011,8 @@ def create_marketplace_paypal_cart_order(
     if clean_item_type not in {"pharmacy", "education"}:
         raise HTTPException(status_code=400, detail="item_type debe ser pharmacy o education")
 
+    if clean_item_type == "pharmacy":
+        validate_shipping_channel(payload.city, "paypal")
     if not payload.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío")
 

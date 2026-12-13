@@ -1,6 +1,7 @@
 from fastapi.responses import FileResponse
 from marketplace_email_style import EMAIL_FONT_DIR, marketplace_email
 from pharmacy_offers import active_offers, catalog_offer, quantities, price_line
+from pharmacy_shipping import DESTINATION_DESCRIPTION, validate_shipping_channel, is_outside_coverage
 from pharmacy_billing import (BILLING_RULE, merchandise_total, order_shipping_fee, pharmacy_amounts,
                               pharmacy_shipping, shipping_label, validate_pharmacy_billing)
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
@@ -116,7 +117,7 @@ class MarketplaceOrderCreate(BaseModel):
     customer_name: str
     customer_phone: str
     customer_email: Optional[str] = None
-    city: Optional[str] = Field(default=None, description="En farmacia, localidad y provincia de Servientrega. Galápagos requiere coordinación con Mayu.")
+    city: Optional[str] = Field(default=None, description=DESTINATION_DESCRIPTION)
     address: Optional[str] = None
     delivery_notes: Optional[str] = None
 
@@ -669,6 +670,8 @@ def build_marketplace_whatsapp_message(order: models.MarketplaceOrder) -> str:
         lines.append(f"Envío: {shipping_label(fee)}")
     lines.append(f"Total: ${float(order.total or 0):.2f} USD")
     lines.append("")
+    if is_outside_coverage(order.city):
+        lines.append("Mi dirección está fuera de cobertura. Por favor, confirmen la entrega de este pedido con Servicio al Cliente.")
     lines.append("Gracias, quedo atento/a a la confirmación.")
 
     return "\n".join(lines)
@@ -1331,6 +1334,7 @@ def create_marketplace_order(
     db: Session = Depends(get_db),
     buyer: Annotated[Optional[models.User], Depends(get_checkout_user)] = None,
 ):
+    validate_shipping_channel(payload.city, payload.payment_method.strip().lower())
     consent = checkout_consent(payload.checkout_privacy_version)
     if not payload.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío")

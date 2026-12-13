@@ -37,8 +37,12 @@ class PharmacyBillingTests(unittest.TestCase):
             for net, expected in ((19.99, fee), (20, 0)):
                 cents = round((net + expected) * 100)
                 self.assertEqual(pharmacy_shipping(net, cents, city), (expected, cents / 100))
+        for city in ("Santa Cruz, Galápagos", "San Cristobal, Galápagos",
+                     "Fuera de cobertura: Sector de prueba, Guayas"):
+            for net in (10, 20, 100):
+                self.assertEqual(pharmacy_shipping(net, (net + 5) * 100, city), (5, net + 5))
         for city in (None, "", "Localidad sin cobertura", "Quito, Guayas",
-                     "Santa Cruz, Galápagos", "San Cristobal, Galápagos"):
+                     "Fuera de cobertura: , Loja", "Fuera de cobertura: Rural, Madrid", "Coordinar envío en Madrid", "Verificar cobertura en Quito, Guayas"):
             for net in (10, 20, 100):
                 with self.assertRaises(HTTPException) as error:
                     pharmacy_shipping(net, int(net * 100), city)

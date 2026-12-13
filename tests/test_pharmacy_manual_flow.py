@@ -93,9 +93,8 @@ class ManualPayments(unittest.TestCase):
         self.assertEqual(self.db.get(models.MarketplaceProduct,284).stock,17)
         self.assertEqual(self.db.get(models.MarketplaceProduct,282).stock,23)
 
-    def test_unavailable_delivery_never_creates_orders_or_consumes_inventory(self):
-        for city in ("Santa Cruz, Galápagos", "Coordinar envío en Galápagos",
-                     "Coordinar envío en Guayas", "Verificar cobertura en Quito, Pichincha"):
+    def test_stale_coordinated_delivery_quote_never_creates_orders_or_consumes_inventory(self):
+        for city in ("Santa Cruz, Galápagos", "San Cristobal, Galápagos"):
             common = dict(city=city, address="Calle de prueba", checkout_privacy_version=VERSION,
                           items=[{"product_id": 1, "quantity": 8}], checkout_total_cents=2400)
             whatsapp = market.MarketplaceOrderCreate(customer_name="Prueba", customer_phone="000", **common)
@@ -104,13 +103,47 @@ class ManualPayments(unittest.TestCase):
                                      (pay.build_marketplace_payphone_payment, card)):
                 with self.subTest(city=city, channel=handler.__name__), self.assertRaises(HTTPException) as exc:
                     handler(payload, self.db)
-                self.assertEqual(exc.exception.status_code, 422)
-                self.assertIn("WhatsApp", exc.exception.detail)
+                self.assertEqual(exc.exception.status_code, 409)
         self.assertEqual(self.stock(), 15)
         self.assertEqual(self.db.query(models.MarketplaceOrder).count(), 0)
         self.assertEqual(self.db.query(models.MembershipPayment).count(), 0)
         self.team_wa.assert_not_called()
         self.team_card.assert_not_called()
+
+    def test_coordinated_delivery_charges_five_and_accepts_both_channels(self):
+        common = dict(city="Santa Cruz, Galápagos", address="Sector de prueba",
+                      checkout_privacy_version=VERSION, items=[{"product_id": 1, "quantity": 7}],
+                      checkout_total_cents=2600)
+        whatsapp = market.create_marketplace_order(market.MarketplaceOrderCreate(
+            customer_name="Prueba", customer_phone="000", **common), self.db, self.buyer)["order"]
+        with patch.object(pay, "payphone_headers"), patch.object(pay, "PAYPHONE_STORE_ID", "fake"), \
+                patch.object(pay, "send_pharmacy_order_received_email"), \
+                patch.object(pay, "send_pharmacy_payphone_request_alert"), \
+                patch.object(pay, "resolve_marketplace_buyer_user", return_value=self.buyer):
+            self.buyer.name, self.buyer.phone, self.buyer.email = "Prueba", "000", "demo@example.invalid"
+            card = pay.build_marketplace_payphone_payment(pay.PayphoneMarketplaceCartRequest(
+                buyer_name="Prueba", buyer_phone="000", buyer_email=self.buyer.email, **common),
+                self.db, buyer_account_id=self.buyer.id)
+        self.assertEqual((whatsapp["total"], whatsapp["shipping_fee"]), (26, 5))
+        self.assertIn("Envío: $5.00 USD", whatsapp["whatsapp_message"])
+        self.assertEqual((card["amount"], card["shipping_fee"]), (26, 5))
+        self.assertEqual(self.stock(), 1)
+
+    def test_outside_coverage_accepts_only_whatsapp_and_preserves_sector(self):
+        common = dict(city="Fuera de cobertura: Sector de prueba, Guayas", address="Calle de prueba",
+                      items=[{"product_id": 1, "quantity": 7}], checkout_total_cents=2600,
+                      checkout_privacy_version=VERSION)
+        card = pay.PayphoneMarketplaceCartRequest(buyer_name="Prueba", buyer_phone="000", **common)
+        with self.assertRaises(HTTPException) as refused:
+            pay.build_marketplace_payphone_payment(card, self.db)
+        self.assertEqual(refused.exception.status_code, 422)
+        self.assertEqual(self.stock(), 15)
+        self.assertEqual(self.db.query(models.MembershipPayment).count(), 0)
+        order = market.create_marketplace_order(market.MarketplaceOrderCreate(
+            customer_name="Prueba", customer_phone="000", **common), self.db, self.buyer)["order"]
+        self.assertEqual((order["shipping_fee"], order["total"], order["city"]), (5, 26, common["city"]))
+        self.assertIn("confirmen la entrega", order["whatsapp_message"])
+        self.assertEqual(self.stock(), 8)
 
     def test_test_order_cancellation_never_credits_new_physical_inventory(self):
         from sqlalchemy import text

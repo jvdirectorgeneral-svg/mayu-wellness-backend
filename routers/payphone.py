@@ -14,6 +14,7 @@ from typing import Annotated, Optional, Literal, List
 import requests
 from pharmacy_checkout_privacy import checkout_consent
 from pharmacy_offers import active_offers, price_line, quantities
+from pharmacy_shipping import DESTINATION_DESCRIPTION, validate_shipping_channel
 from pharmacy_billing import BILLING_RULE, pharmacy_amounts, pharmacy_shipping, validate_pharmacy_billing
 from fastapi import APIRouter, Depends, HTTPException, Form
 from fastapi.responses import RedirectResponse, HTMLResponse, Response
@@ -187,7 +188,7 @@ class PayphoneMarketplaceCartRequest(BaseModel):
     buyer_name: Optional[str] = None
     buyer_phone: Optional[str] = None
     buyer_email: Optional[str] = None
-    city: Optional[str] = Field(default=None, description="En farmacia, localidad y provincia de Servientrega. Galápagos requiere coordinación con Mayu.")
+    city: Optional[str] = Field(default=None, description=DESTINATION_DESCRIPTION)
     address: Optional[str] = None
     delivery_notes: Optional[str] = None
 
@@ -659,6 +660,8 @@ def build_marketplace_payphone_payment(
         raise HTTPException(status_code=400, detail="item_type debe ser pharmacy o education")
 
     consent = checkout_consent(payload.checkout_privacy_version) if clean_item_type == "pharmacy" else None
+    if clean_item_type == "pharmacy":
+        validate_shipping_channel(payload.city, "payphone")
     if not payload.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío")
 
