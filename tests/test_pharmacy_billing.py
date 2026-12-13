@@ -19,8 +19,8 @@ from pharmacy_billing import FIELDS, pharmacy_amounts, pharmacy_shipping, valida
 class PharmacyBillingTests(unittest.TestCase):
     def test_shipping_uses_discounted_product_total(self):
         for gross, discount, cents, expected_fee in (
-            (11.50, 0, 1550, 4), (19.99, 0, 2399, 4), (20, 0, 2400, 4), (20.01, 0, 2001, 0),
-            (23, 0, 2300, 0), (20, 10, 2200, 4), (22.22, 10, 2400, 4), (22.23, 10, 2001, 0),
+            (11.50, 0, 1550, 4), (19.99, 0, 2399, 4), (20, 0, 2000, 0), (20.01, 0, 2001, 0),
+            (23, 0, 2300, 0), (20, 10, 2200, 4), (22.22, 10, 2000, 0), (22.23, 10, 2001, 0),
         ):
             net = pharmacy_amounts(gross, discount)[1]
             with self.subTest(gross=gross, discount=discount):
@@ -34,7 +34,7 @@ class PharmacyBillingTests(unittest.TestCase):
     def test_coverage_precedes_the_free_shipping_rule(self):
         for city, fee in (("Quito, Pichincha", 3), ("Cumbaya, Pichincha", 3),
                           ("Puerto Quito, Pichincha", 4), ("Guayaquil, Guayas", 5)):
-            for net, expected in ((19.99, fee), (20, fee), (20.01, 0)):
+            for net, expected in ((19.99, fee), (20, 0), (20.01, 0)):
                 cents = round((net + expected) * 100)
                 self.assertEqual(pharmacy_shipping(net, cents, city), (expected, cents / 100))
         for city in ("Santa Cruz, Galápagos", "San Cristobal, Galápagos",

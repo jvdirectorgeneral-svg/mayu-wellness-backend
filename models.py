@@ -861,6 +861,7 @@ class MembershipPayment(Base):
 
     paypal_order_id = Column(String, unique=True, nullable=True, index=True)
     paypal_capture_id = Column(String, unique=True, nullable=True, index=True)
+    pharmacy_payphone_check_at = Column(DateTime, nullable=True)
 
     amount = Column(Float, nullable=False)
     currency = Column(String, nullable=False, default="USD")

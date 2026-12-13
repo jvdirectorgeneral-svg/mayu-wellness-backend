@@ -31,8 +31,9 @@ from marketing_uploads import router as marketing_uploads_router
 from marketplace import router as marketplace_router
 from education import router as education_router
 from education_orders import router as education_orders_router
-from routers.payphone import router as payphone_router, restore_pharmacy_reservation
+from routers.payphone import router as payphone_router, restore_pharmacy_reservation, reconcile_due_pharmacy_payment
 from pharmacy_payment_window import sweep as sweep_pharmacy_reservations
+from pharmacy_shipping import FREE_FROM_CENTS
 from marketplace_paypal import router as marketplace_paypal_router
 from pharmacy_loyalty import router as pharmacy_loyalty_router
 from doctor_prescribers import router as doctor_prescribers_router
@@ -57,6 +58,9 @@ with engine.begin() as connection:
         "ALTER TABLE marketplace_stock_presentations ADD COLUMN IF NOT EXISTS first_count_revision INTEGER",
         "CREATE UNIQUE INDEX IF NOT EXISTS ix_marketplace_stock_pools_catalog_key ON marketplace_stock_pools(catalog_key)",
         "ALTER TABLE marketplace_orders ADD COLUMN IF NOT EXISTS buyer_account_id INTEGER",
+        "ALTER TABLE membership_payments ADD COLUMN IF NOT EXISTS pharmacy_payphone_check_at TIMESTAMP",
+        "CREATE INDEX IF NOT EXISTS ix_pharmacy_payphone_check ON membership_payments(pharmacy_payphone_check_at) "
+        "WHERE provider='payphone' AND payment_type='marketplace_pharmacy' AND status IN ('pending','provider_failed')",
         "CREATE INDEX IF NOT EXISTS ix_marketplace_orders_buyer_account_id ON marketplace_orders(buyer_account_id)",
         "CREATE INDEX IF NOT EXISTS ix_pharmacy_checkout_window ON membership_payments(created_at,id) "
         "WHERE status IN ('awaiting_payphone_attempt','rejected_no_attempt')",
@@ -117,6 +121,7 @@ app = FastAPI(
 async def start_pharmacy_expiry():
     stop = asyncio.Event()
     app.state.pharmacy_sweep_ok = None
+    app.state.pharmacy_provider_check_ok = None
 
     async def run():
         while not stop.is_set():
@@ -132,18 +137,37 @@ async def start_pharmacy_expiry():
     app.state.pharmacy_expiry_stop = stop
     app.state.pharmacy_expiry_task = asyncio.create_task(run())
 
+    async def check_started_payments():
+        while not stop.is_set():
+            try:
+                found = await asyncio.to_thread(reconcile_due_pharmacy_payment)
+                app.state.pharmacy_provider_check_ok = monotonic()
+            except Exception:
+                logging.getLogger(__name__).exception("Pharmacy payment reconciliation will retry")
+                found = False
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=2 if found else 8)
+            except asyncio.TimeoutError:
+                pass
+    app.state.pharmacy_payphone_task = asyncio.create_task(check_started_payments())
+
 
 @app.get("/health/pharmacy-reservations")
 def pharmacy_reservations_health():
     last = app.state.pharmacy_sweep_ok
     active = last is not None and monotonic() - last < 60 and not app.state.pharmacy_expiry_task.done()
-    return {"worker_active": active, "timeout_minutes": 15}
+    checked = app.state.pharmacy_provider_check_ok
+    return {"worker_active": active, "timeout_minutes": 15,
+            "payphone_reconciliation_active": checked is not None and monotonic() - checked < 60
+                                             and not app.state.pharmacy_payphone_task.done(),
+            "free_shipping_from_cents": FREE_FROM_CENTS}
 
 
 @app.on_event("shutdown")
 async def stop_pharmacy_expiry():
     app.state.pharmacy_expiry_stop.set()
     await app.state.pharmacy_expiry_task
+    await app.state.pharmacy_payphone_task
 
 
 @app.on_event("startup")

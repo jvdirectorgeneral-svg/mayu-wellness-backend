@@ -6,7 +6,7 @@ from fastapi import HTTPException
 
 DESTINATIONS = json.loads((Path(__file__).parent / "assets/pharmacy_shipping_destinations.json").read_text())
 RATES_CENTS = {"quito": 300, "pichincha": 400, "continental": 500}
-FREE_FROM_CENTS = 2001
+FREE_FROM_CENTS = 2000
 OUTSIDE_PREFIX = "Fuera de cobertura: "
 DESTINATION_DESCRIPTION = "Localidad y provincia de entrega. Para Galápagos y sectores fuera de cobertura se crea el pedido por el valor de los productos y Mayu cotiza el envío por WhatsApp."
 MANUAL_PREFIX = "Coordinar envío en "

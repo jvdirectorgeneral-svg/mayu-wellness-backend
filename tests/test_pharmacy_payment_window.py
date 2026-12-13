@@ -61,6 +61,65 @@ class CheckoutWindowTests(unittest.TestCase):
     def sweep(self,seconds):
         return window.sweep(api.restore_pharmacy_reservation,sessions=self.sessions,now=self.at+timedelta(seconds=seconds))
 
+    def start_link(self):
+        self.provider.return_value = {"link": "https://example.invalid/pay", "sent_body": {
+            "oneTime": True, "expireIn": 1, "clientTransactionId": self.ref}}
+        with patch.object(window, "utcnow", return_value=self.at):
+            api.start_pharmacy_reservation(self.id, self.key, self.db)
+
+    def reconcile(self, seconds, response):
+        with patch.object(api.requests, "get") as get:
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = response
+            result = api.reconcile_due_pharmacy_payment(self.sessions, self.at + timedelta(seconds=seconds))
+        self.db.expire_all()
+        return result
+
+    def sale(self, **changes):
+        return {**{"statusCode": 2, "transactionStatus": "Canceled", "amount": 1700,
+                   "clientTransactionId": self.ref, "transactionId": 123, "currency": "USD"}, **changes}
+
+    def test_confirmed_decline_releases_once_after_last_possible_retry(self):
+        self.start_link()
+        self.reconcile(1, self.sale())
+        self.assertEqual(api.pharmacy_reservation_status(self.id, self.key, self.db)["outcome"], "declined")
+        self.assertEqual(self.balances(), (4,80))
+        self.assertIn("Error de compra", api.payphone_response(123, self.ref, db=self.db).body.decode())
+        self.reconcile(4261, self.sale())
+        self.assertEqual(self.p.status, "not_confirmed")
+        self.assertEqual(self.balances(), (7,100))
+        self.assertFalse(self.reconcile(4800, self.sale()))
+        self.assertTrue(api.admin_decline_pharmacy_payphone_payment(self.id,self.db,self.user)["already_declined"])
+        self.assertEqual(self.balances(), (7,100))
+
+    def test_ambiguous_or_mismatched_receipt_preserves_reservation(self):
+        self.start_link()
+        for i, response in enumerate(({}, self.sale(clientTransactionId="another"),
+                self.sale(amount=1800), self.sale(currency="EUR"), self.sale(storeId="different"),
+                self.sale(transactionId=None), self.sale(statusCode=1), self.sale(transactionStatus="Approved"),
+                [self.sale(), self.sale(statusCode=1, transactionStatus="Pending")])):
+            self.reconcile(4300 + i * 310, response)
+            self.assertEqual(self.p.status, "pending")
+        self.assertEqual(self.balances(), (4,80))
+
+    def test_retry_approved_before_link_closes_stays_for_manual_confirmation(self):
+        self.start_link()
+        self.reconcile(1, self.sale())
+        self.reconcile(4261, [self.sale(), self.sale(statusCode=3, transactionStatus="Approved", transactionId=456)])
+        self.assertEqual(self.p.status, "provider_review")
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(), 0)
+        self.assertEqual(self.balances(), (4,80))
+
+    def test_manual_release_during_provider_lookup_cannot_double_credit(self):
+        self.start_link()
+        def already_declined(*args):
+            api.admin_decline_pharmacy_payphone_payment(self.id, self.db, self.user)
+            return "provider_failed", ["123"]
+        with patch.object(api, "provider_sale_outcome", side_effect=already_declined):
+            api.reconcile_due_pharmacy_payment(self.sessions, self.at + timedelta(minutes=80))
+        self.assertEqual(self.balances(), (7,100))
+        self.assertEqual(self.p.status, "not_confirmed")
+
     def test_expired_test_reservation_adds_nothing_after_launch(self):
         from sqlalchemy import text
         from pharmacy_stock_launch import initialize_real_inventory

@@ -2,13 +2,13 @@ import os
 import secrets
 import math
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import pharmacy_payment_window as window
 import time
 import json
 import html
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional, Literal, List
 
 import requests
@@ -964,6 +964,8 @@ def confirm_marketplace_payphone_payment(
             raise HTTPException(404, "Pago no encontrado")
         if not approved_by:
             ensure_not_declined(payment)
+            if payment.status == "provider_failed":
+                raise HTTPException(409, "Pago rechazado por PayPhone. Conservamos los productos en tu carrito.")
             order = pharmacy_order_for_payment(db, payment)
             if order and order.admin_verified and order.admin_verified_by and order.payment_status == "paid":
                 return {"success": True, "payment_status": "paid",
@@ -1316,6 +1318,101 @@ def lock_payment(db, payment_id):
     return db.query(models.MembershipPayment).filter_by(id=payment_id).with_for_update().populate_existing().first()
 
 
+def provider_sale_outcome(reference, amount, currency):
+    """Read the merchant's transaction. Missing or conflicting evidence leaves stock reserved."""
+    try:
+        response = requests.get(f"{PAYPHONE_BASE_URL}/Sale/client/{quote(reference, safe='')}",
+                                headers=payphone_headers(), timeout=(3, 5), allow_redirects=False)
+        if response.status_code != 200:
+            return None
+        body = response.json()
+    except (HTTPException, requests.RequestException, ValueError):
+        return None
+    records = body if isinstance(body, list) else [body]
+    if not records:
+        return None
+    status = None
+    transaction_ids = []
+    for row in records:
+        if not isinstance(row, dict) or row.get("clientTransactionId") != reference:
+            return None
+        if (row.get("amount") != cents(amount) or str(row.get("currency") or currency).upper() != currency
+                or (row.get("storeId") and str(row["storeId"]) != str(PAYPHONE_STORE_ID))):
+            return None
+        transaction = str(row.get("transactionId") or "")
+        if not transaction.isascii() or not transaction.isdigit() or int(transaction) <= 0:
+            return None
+        pair = (str(row.get("statusCode")), str(row.get("transactionStatus", "")).lower())
+        if pair == ("3", "approved"):
+            status = "provider_review"
+        elif pair in {("2", "canceled"), ("2", "cancelled")}:
+            status = status or "provider_failed"
+        else:
+            return None
+        transaction_ids.append(transaction)
+    return status, transaction_ids
+
+
+def reconcile_due_pharmacy_payment(sessions=SessionLocal, now=None):
+    now = now or window.utcnow()
+    P = models.MembershipPayment
+    with sessions() as db:
+        # Claim a single lookup across workers, then release the database lock before HTTP.
+        payment = db.query(P).filter(
+            P.provider == "payphone", P.payment_type == "marketplace_pharmacy",
+            P.status.in_(("pending", "provider_failed")), P.admin_verified.is_(False),
+            P.paid_at.is_(None), P.order_id.is_(None),
+            (P.pharmacy_payphone_check_at <= now) |
+            (P.pharmacy_payphone_check_at.is_(None) & (P.created_at >= now - timedelta(days=2))),
+        ).order_by(P.pharmacy_payphone_check_at.asc().nullsfirst(), P.id).with_for_update(skip_locked=True).first()
+        if not payment:
+            return False
+        payment_id, reference, amount, currency = payment.id, payment.paypal_order_id, payment.amount, payment.currency
+        original = get_original_payment_payload(payment)
+        link = (original.get("payphone") or {}).get("sent_body") or {}
+        started = (original.get("checkout_window") or {}).get("attempted_at")
+        try:
+            start = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(timezone.utc).replace(tzinfo=None)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            start = None
+        eligible = (reference and start and link.get("oneTime") is True and link.get("clientTransactionId") == reference
+                    and type(link.get("expireIn")) is int and 0 < link["expireIn"] <= 24)
+        if not eligible:
+            # Older or unbounded links remain available for manual review only.
+            payment.pharmacy_payphone_check_at = datetime.max
+            db.commit()
+            return True
+        # A single-use link can still be paid after a decline. Allow for the final open
+        # form's ten-minute validity and the bounded link-creation request.
+        closes = start + timedelta(hours=link["expireIn"], minutes=11)
+        interval = timedelta(seconds=30) if now < closes else timedelta(minutes=5)
+        if now > closes + timedelta(days=1):
+            interval = timedelta(hours=12)
+        payment.pharmacy_payphone_check_at = now + interval if now < closes + timedelta(days=7) else datetime.max
+        db.commit()
+    evidence = provider_sale_outcome(reference, amount, currency)
+    if evidence:
+        status, transaction_ids = evidence
+        with sessions() as db:
+            payment = lock_payment(db, payment_id)
+            if (not payment or payment.status not in {"pending", "provider_failed"} or payment.paid_at
+                    or payment.admin_verified or payment.order_id or pharmacy_order_for_payment(db, payment)):
+                return True
+            original = get_original_payment_payload(payment)
+            if status == "provider_failed" and now >= closes:
+                historical = was_test(db, payment_id=payment.id)
+                released = not historical and restore_pharmacy_reservation(db, original["marketplace"])
+                if not released and not historical:
+                    raise ValueError("Unverified pharmacy inventory reservation")
+                payment.raw_payload = json.dumps({"previous_payload": payment.raw_payload,
+                    "pharmacy_decline": {"source": "payphone_sale", "transaction_ids": transaction_ids,
+                                         "at": now.isoformat(), "inventory_released": released}})
+                status = "not_confirmed"
+            payment.status = status
+            db.commit()
+    return True
+
+
 def pharmacy_admin_payment(db, payment_id, current_user):
     require_payphone_pharmacy_admin(current_user)
     payment = lock_payment(db, payment_id)
@@ -1328,7 +1425,7 @@ def ensure_not_declined(payment):
     if payment.status == window.EXPIRED:
         raise HTTPException(409, window.EXPIRED_TEXT)
     if payment.status == "not_confirmed":
-        raise HTTPException(status_code=409, detail="Este pago ya fue marcado como no confirmado.")
+        raise HTTPException(status_code=409, detail="Pago no confirmado. Puedes volver al carrito.")
 
 
 @router.post("/marketplace/admin/payments/{payment_id}/decline")
@@ -1540,6 +1637,12 @@ def pharmacy_review_page(reference):
                         headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 
+def pharmacy_failed_page():
+    return HTMLResponse((_CHECKOUT_TEMPLATES / "pharmacy_payment_failed.html").read_text()
+                        .replace("{{catalog}}", window.PUBLIC_MARKETPLACE),
+                        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
 @router.get("/response")
 def payphone_response(
     id: Optional[int] = None,
@@ -1566,6 +1669,15 @@ def payphone_response(
             return RedirectResponse(window.PUBLIC_MARKETPLACE, status_code=302)
         if payment.status == window.WAITING:
             return RedirectResponse(window.PUBLIC_MARKETPLACE, status_code=302)
+        if get_original_payment_payload(payment).get("checkout_window"):
+            # Links use the Sale lookup. Visiting a return URL is not a payment decision.
+            order = pharmacy_order_for_payment(db, payment)
+            if payment.status in {"provider_failed", "not_confirmed", window.EXPIRED} or (
+                    order and order.status in {"cancelled", "returned", "refunded"}):
+                return pharmacy_failed_page()
+            if order and order.admin_verified and order.payment_status == "paid":
+                return pharmacy_purchase_complete(order.order_code)
+            return pharmacy_review_page(clientTransactionId)
         # Provider evidence is only advisory. A transient error must not change a decision.
         try:
             evidence = confirm_payphone_button_transaction(id, clientTransactionId)
@@ -1657,25 +1769,34 @@ def pharmacy_reservation_status(payment_id: int, key: str = Form(..., max_length
     p, checkout = gated_payment(db, payment_id, key)
     waiting = p.status == window.WAITING and not (p.paid_at or p.admin_verified or p.order_id)
     started = p.status == "pending" and bool(checkout.get("attempted_at"))
+    outcome = "pending"
     if waiting:
         title, msg = "Inicia tu pago", "Tienes 15 minutos desde que se creó la reserva para iniciar el pago. Si no lo inicias, los productos volverán al inventario."
     elif started:
         title, msg = "Pago iniciado", "Puedes continuar con el pago con tarjeta. Si ya pagaste, vuelve al Marketplace."
     elif p.status == window.EXPIRED:
+        outcome = "declined"
         title, msg = "Orden rechazada", window.EXPIRED_TEXT
-    elif p.status in {"provider_review","provider_failed","failed"}:
+    elif p.status in {"provider_failed", "not_confirmed"}:
+        outcome = "declined"
+        title, msg = "Error de compra", "El pago no se confirmó. Conservamos los productos en tu carrito."
+    elif p.status in {"provider_review","failed"}:
+        if p.status == "provider_review":
+            outcome = "review"
         title, msg = "Pago en revisión", "Administración revisará el pago. Recibirás la confirmación por correo."
     elif p.status in {"paid", "verified"}:
         order = pharmacy_order_for_payment(db, p)
-        if order and order.admin_verified and order.payment_status == "paid":
-            title, msg = "Pago aprobado", "Tu compra está confirmada. Revisa tu correo electrónico."
-        elif order and order.status in {"cancelled","returned","refunded"}:
+        if order and order.status in {"cancelled","returned","refunded"}:
+            outcome = "declined"
             title, msg = "Pedido cerrado", "Consulta a Marketplace Mayu si necesitas ayuda con el pedido."
+        elif order and order.admin_verified and order.payment_status == "paid":
+            outcome = "paid"
+            title, msg = "Pago aprobado", "Tu compra está confirmada. Revisa tu correo electrónico."
         else:
             title, msg = "Pago en revisión", "Administración comprobará el pago."
     else:
         title, msg = "Pago no confirmado", "Esta reserva ya no está disponible para pagar."
-    return {"title": title, "message": msg, "reference": p.paypal_order_id,
+    return {"outcome": outcome, "title": title, "message": msg, "reference": p.paypal_order_id,
             "amount": f"{p.amount:.2f}", "can_start": waiting or started, "started": started,
             "remaining_seconds": max(0, math.ceil((p.created_at + window.WINDOW - window.utcnow()).total_seconds())) if waiting else None}
 
