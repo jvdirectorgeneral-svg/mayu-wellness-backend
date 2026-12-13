@@ -6,7 +6,7 @@ from hashlib import sha256
 from typing import Iterable, Optional
 
 import resend
-from pharmacy_billing import order_shipping_fee, shipping_label
+from pharmacy_billing import order_shipping_fee, order_shipping_quote_pending, shipping_label
 from sqlalchemy.orm import Session
 
 import models
@@ -199,13 +199,23 @@ def send_pharmacy_order_received_email(
     *,
     created_at: datetime,
     shipping_fee: Optional[float] = None,
+    shipping_quote_pending: bool = False,
 ):
     """Correo comercial para el comprador, sin instrucciones administrativas."""
     if not buyer_email or not buyer_email.strip():
         return {"sent": False, "detail": "Compra sin correo del cliente"}
 
-    shipping_row = (f"<tr><td><strong>Envío</strong></td><td>{shipping_label(shipping_fee)}</td></tr>"
-                    if shipping_fee is not None else "")
+    shipping_row = (f"<tr><td><strong>Envío</strong></td><td>{shipping_label(shipping_fee, shipping_quote_pending)}</td></tr>"
+                    if shipping_fee is not None or shipping_quote_pending else "")
+    total_label = "Total de productos" if shipping_quote_pending else "Total"
+    order_notice = (
+        "Recibimos tu pedido por el valor de los productos. Comunícate con el equipo Mayu por "
+        "WhatsApp para cotizar el envío y confirmar el importe antes del pago."
+        if shipping_quote_pending else
+        "Estamos verificando el pago de tu pedido. Te enviaremos un nuevo correo "
+        "cuando la compra esté confirmada y entre a preparación."
+    )
+    order_state = "Envío por cotizar" if shipping_quote_pending else "Pago en verificación"
     product_rows = pharmacy_order_product_rows(items)
     delivery_rows = ""
     if city or address:
@@ -244,14 +254,13 @@ def send_pharmacy_order_received_email(
       <div style="padding:24px;border:1px solid #d9e4e1;border-top:0">
         <h2 style="margin-top:0">Hemos recibido tu compra</h2>
         <p>Hola {html.escape(buyer_name or 'Cliente')},</p>
-        <p>Estamos verificando el pago de tu pedido. Te enviaremos un nuevo correo
-        cuando la compra esté confirmada y entre a preparación.</p>
+        <p>{order_notice}</p>
         <table style="width:100%;border-collapse:collapse">
           <tr><td><strong>Pedido</strong></td><td>{html.escape(client_transaction_id)}</td></tr>
           <tr><td><strong>Fecha del pedido</strong></td><td>{pharmacy_order_date(created_at)}</td></tr>
-          <tr><td><strong>Estado</strong></td><td>Pago en verificación</td></tr>
+          <tr><td><strong>Estado</strong></td><td>{order_state}</td></tr>
           {shipping_row}
-          <tr><td><strong>Total</strong></td><td>${total:.2f} USD</td></tr>
+          <tr><td><strong>{total_label}</strong></td><td>${total:.2f} USD</td></tr>
         </table>
         <h3>Resumen de tu compra</h3><ul>{product_rows}</ul>
         {benefits_section}
@@ -365,7 +374,9 @@ def notify_customer_order(
             """
     if include_summary or include_delivery:
         fee = order_shipping_fee(order)
-        shipping_line = f"<p>Envío: {shipping_label(fee)}</p>" if fee is not None else ""
+        pending = order_shipping_quote_pending(order)
+        shipping_line = f"<p>Envío: {shipping_label(fee, pending)}</p>" if fee is not None or pending else ""
+        total_label = "Total de productos" if pending else "Total"
         detail = f"""
         <table style="width:100%;border-collapse:collapse">
           <thead><tr><th>Producto</th><th>Cant.</th><th>Precio</th><th>Total</th></tr></thead>
@@ -374,7 +385,7 @@ def notify_customer_order(
         <p>Subtotal: ${float(order.subtotal or 0):.2f}</p>
         <p>Descuento: ${float(order.discount_amount or 0):.2f}</p>
         {shipping_line}
-        <p><strong>Total: ${float(order.total or 0):.2f} {order.currency}</strong></p>
+        <p><strong>{total_label}: ${float(order.total or 0):.2f} {order.currency}</strong></p>
         {doctor_notice}
         """
 

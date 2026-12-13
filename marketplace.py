@@ -1,8 +1,8 @@
 from fastapi.responses import FileResponse
 from marketplace_email_style import EMAIL_FONT_DIR, marketplace_email
 from pharmacy_offers import active_offers, catalog_offer, quantities, price_line
-from pharmacy_shipping import DESTINATION_DESCRIPTION, validate_shipping_channel, is_outside_coverage
-from pharmacy_billing import (BILLING_RULE, merchandise_total, order_shipping_fee, pharmacy_amounts,
+from pharmacy_shipping import DESTINATION_DESCRIPTION, validate_shipping_channel
+from pharmacy_billing import (BILLING_RULE, merchandise_total, order_shipping_fee, order_shipping_quote_pending, pharmacy_amounts,
                               pharmacy_shipping, shipping_label, validate_pharmacy_billing)
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session, selectinload
@@ -546,6 +546,7 @@ def order_to_dict(order: models.MarketplaceOrder):
         "discount_percent": getattr(order, "discount_percent", 0),
         "discount_amount": getattr(order, "discount_amount", 0),
         "shipping_fee": order_shipping_fee(order),
+        "shipping_quote_pending": order_shipping_quote_pending(order),
         "total": order.total,
         "currency": order.currency,
         "payment_method": order.payment_method,
@@ -669,12 +670,14 @@ def build_marketplace_whatsapp_message(order: models.MarketplaceOrder) -> str:
         )
 
     fee = order_shipping_fee(order)
-    if fee is not None:
-        lines.append(f"Envío: {shipping_label(fee)}")
-    lines.append(f"Total: ${float(order.total or 0):.2f} USD")
+    pending = order_shipping_quote_pending(order)
+    if fee is not None or pending:
+        lines.append(f"Envío: {shipping_label(fee, pending)}")
+    total_label = "Total de productos" if pending else "Total"
+    lines.append(f"{total_label}: ${float(order.total or 0):.2f} USD")
     lines.append("")
-    if is_outside_coverage(order.city):
-        lines.append("Mi dirección está fuera de cobertura. Por favor, confirmen la entrega de este pedido con Servicio al Cliente.")
+    if pending:
+        lines.append("Mi dirección está fuera de cobertura. Por favor, cotícenme el envío y confirmen la entrega antes del pago.")
     lines.append("Gracias, quedo atento/a a la confirmación.")
 
     return "\n".join(lines)
@@ -686,6 +689,7 @@ def send_marketplace_order_received_email(order: models.MarketplaceOrder):
         buyer_name=order.customer_name,
         buyer_email=order.customer_email or order.billing_email,
         total=float(order.total or 0), shipping_fee=order_shipping_fee(order),
+        shipping_quote_pending=order_shipping_quote_pending(order),
         items=[{"title": item.product_name_snapshot, "quantity": item.quantity,
                 "total": item.total_snapshot} for item in order.items],
         city=order.city, address=order.address,
@@ -1416,7 +1420,7 @@ def create_marketplace_order(
     order = models.MarketplaceOrder(
         order_code=generate_order_code(),
         buyer_account_id=buyer.id if buyer else None,
-        raw_payment_payload=json.dumps({"marketplace":{"inventory_reserved":True,"inventory_debits":debits,"checkout_privacy":consent,"shipping_fee":shipping_fee,"offer_cents":locked_by_product}}),
+        raw_payment_payload=json.dumps({"marketplace":{"inventory_reserved":True,"inventory_debits":debits,"checkout_privacy":consent,"shipping_fee":shipping_fee,"shipping_quote_pending":shipping_fee is None,"offer_cents":locked_by_product}}),
         user_id=user_id,
         customer_name=customer_name,
         customer_phone=customer_phone,

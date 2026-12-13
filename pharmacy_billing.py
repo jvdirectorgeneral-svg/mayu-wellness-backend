@@ -28,30 +28,39 @@ def pharmacy_shipping(net, checkout_total_cents, city):
     """Quote a nonempty pharmacy cart and check the total the customer saw."""
     goods_cents = int(Decimal(str(net)).quantize(CENT, rounding=ROUND_HALF_UP) * 100)
     fee_cents = destination_fee(city, goods_cents)
-    total_cents = goods_cents + fee_cents
-    if checkout_total_cents != total_cents and (checkout_total_cents is not None or fee_cents):
+    total_cents = goods_cents + (fee_cents or 0)
+    if checkout_total_cents != total_cents and (checkout_total_cents is not None or fee_cents != 0):
         raise HTTPException(409, "Actualiza el carrito y revisa el total con envío antes de continuar.")
-    return fee_cents / 100, total_cents / 100
+    return fee_cents / 100 if fee_cents is not None else None, total_cents / 100
 
 
-def order_shipping_fee(order):
-    """Historical orders with no shipping snapshot keep their original amount."""
+def _shipping_snapshot(order):
     raw = getattr(order, "raw_payment_payload", None)
     if not raw:
-        return None
+        return {}
     try:
         data = json.loads(raw)
     except (TypeError, ValueError):
-        return None
+        return {}
     marketplace = data.get("marketplace") if isinstance(data, dict) else None
-    return marketplace.get("shipping_fee") if isinstance(marketplace, dict) else None
+    return marketplace if isinstance(marketplace, dict) else {}
+
+
+def order_shipping_fee(order):
+    return _shipping_snapshot(order).get("shipping_fee")
+
+
+def order_shipping_quote_pending(order):
+    return _shipping_snapshot(order).get("shipping_quote_pending") is True
 
 
 def merchandise_total(order):
     return round(float(order.total or 0) - (order_shipping_fee(order) or 0), 2)
 
 
-def shipping_label(fee):
+def shipping_label(fee, quote_pending=False):
+    if quote_pending:
+        return "Por cotizar con el equipo Mayu por WhatsApp"
     return "Gratis" if fee == 0 else f"${fee:.2f} USD"
 
 
