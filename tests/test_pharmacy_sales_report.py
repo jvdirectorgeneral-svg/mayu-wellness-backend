@@ -51,7 +51,7 @@ class Sales(unittest.TestCase):
         return build(self.db,date(2026,12,9),date(2026,12,9),self.now)
     def test_totals(self):
         r=self.report();self.assertEqual((r['count'],r['amount']),(2,13));self.assertAlmostEqual(r['growth'],.3)
-        self.assertEqual([x[1:3] for x in r['channels']],[[1,11],[1,2]])
+        self.assertEqual([x[1:3] for x in r['channels']],[[1,11],[1,2],[0,0]])
         self.assertAlmostEqual(r['channels'][1][-1],-.6)
         self.assertEqual(len(r['events']),1);self.assertEqual(sum(round(x[8]*100) for x in r['detail']),1300)
         line=next(x for x in r['detail'] if x[9]==120);self.assertEqual(line[8],9.17)
@@ -59,6 +59,16 @@ class Sales(unittest.TestCase):
         self.assertEqual(self.db.get(m.MarketplaceStockPool,3).balance,39)
         self.assertEqual(len(r['stock']),2)
         self.assertEqual(r['products'][0][1],2)
+    def test_paypal_separate_from_payphone(self):
+        self.db.get(m.MarketplaceOrder,3).payment_method="paypal"
+        self.db.commit()
+        r=self.report()
+        self.assertEqual(r["channels"][2][:3],["PayPal",1,11])
+        self.assertEqual(r["trend"][0][-4:],[2,13,1,11])
+        self.assertEqual(sum(x[8] for x in r["products"]),11)
+        self.assertTrue(export_pdf(r).startswith(b"%PDF"))
+        self.assertEqual(load_workbook(BytesIO(export_xlsx(r)))["Canales"]["C7"].value,11)
+
     def test_empty(self):
         r=build(self.db,date(2026,11,28),date(2026,11,28),self.now)
         self.assertEqual(r['count'],0);self.assertIsNone(r['growth']);self.assertFalse(r['base'])

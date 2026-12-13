@@ -35,6 +35,7 @@ from routers.payphone import router as payphone_router, restore_pharmacy_reserva
 from pharmacy_payment_window import sweep as sweep_pharmacy_reservations
 from pharmacy_shipping import FREE_FROM_CENTS
 from marketplace_paypal import router as marketplace_paypal_router
+import pharmacy_paypal
 from pharmacy_loyalty import router as pharmacy_loyalty_router
 from doctor_prescribers import router as doctor_prescribers_router
 from nuvei_membership import router as nuvei_membership_router
@@ -151,6 +152,19 @@ async def start_pharmacy_expiry():
                 pass
     app.state.pharmacy_payphone_task = asyncio.create_task(check_started_payments())
 
+    async def check_paypal_orders():
+        while not stop.is_set():
+            try:
+                found = await asyncio.to_thread(pharmacy_paypal.reconcile_due)
+            except Exception:
+                logging.getLogger(__name__).warning("Pharmacy PayPal reconciliation will retry")
+                found = False
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=1 if found else 6)
+            except asyncio.TimeoutError:
+                pass
+    app.state.pharmacy_paypal_task = asyncio.create_task(check_paypal_orders())
+
 
 @app.get("/health/pharmacy-reservations")
 def pharmacy_reservations_health():
@@ -168,6 +182,7 @@ async def stop_pharmacy_expiry():
     app.state.pharmacy_expiry_stop.set()
     await app.state.pharmacy_expiry_task
     await app.state.pharmacy_payphone_task
+    await app.state.pharmacy_paypal_task
 
 
 @app.on_event("startup")
@@ -308,7 +323,7 @@ async def security_headers(request: Request, call_next):
             "form-action https:; frame-src https:; frame-ancestors "
             "https://mayuwellnesclub.com https://www.mayuwellnesclub.com"
         )
-    elif request.url.path.startswith("/payphone/marketplace/reserva"):
+    elif request.url.path.startswith(("/payphone/marketplace/reserva", "/payments/paypal/pharmacy/")):
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = (
@@ -356,6 +371,7 @@ app.include_router(education_router)
 app.include_router(education_orders_router)
 app.include_router(payphone_router)
 app.include_router(marketplace_paypal_router)
+app.include_router(pharmacy_paypal.router)
 app.include_router(pharmacy_loyalty_router)
 app.include_router(doctor_prescribers_router)
 app.include_router(nuvei_membership_router)

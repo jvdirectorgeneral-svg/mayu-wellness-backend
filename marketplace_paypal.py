@@ -875,6 +875,8 @@ def create_marketplace_paypal_order(
     if payload.quantity <= 0:
         raise HTTPException(status_code=400, detail="La cantidad debe ser mayor a cero")
 
+    if payload.item_type.strip().lower() == "pharmacy":
+        raise HTTPException(422, "Actualiza el carrito de Farmacia para pagar con PayPal.")
     item = get_marketplace_item(db, payload.item_type, payload.item_id)
 
     user = None
@@ -1012,7 +1014,7 @@ def create_marketplace_paypal_cart_order(
         raise HTTPException(status_code=400, detail="item_type debe ser pharmacy o education")
 
     if clean_item_type == "pharmacy":
-        validate_shipping_channel(payload.city, "paypal")
+        raise HTTPException(422, "Actualiza el carrito de Farmacia para pagar con PayPal.")
     if not payload.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío")
 

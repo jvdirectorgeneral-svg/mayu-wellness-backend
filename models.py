@@ -1655,3 +1655,17 @@ class EducationOrderItem(Base):
         "EducationResource",
         back_populates="order_items",
     )
+
+
+class PharmacyPayPalCheckout(Base):
+    __tablename__ = "pharmacy_paypal_checkouts"
+
+    order_id = Column(Integer, ForeignKey("marketplace_orders.id"), primary_key=True, autoincrement=False)
+    request_hash = Column(String(64), unique=True, nullable=False)
+    cart_hash = Column(String(64), nullable=False)
+    provider_order = Column(String(64), unique=True)
+    merchant_id = Column(String(64))
+    approval_url = Column(Text)
+    capture_id = Column(String(64), unique=True)
+    expires_at = Column(DateTime, nullable=False)
+    next_check = Column(DateTime, index=True)

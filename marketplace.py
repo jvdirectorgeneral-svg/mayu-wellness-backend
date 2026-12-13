@@ -458,7 +458,7 @@ def tracking_email_sent(order: models.MarketplaceOrder) -> bool:
 def order_to_dict(order: models.MarketplaceOrder):
     payment_method = (order.payment_method or "").strip().lower()
     doctor_percent = 22.0 if payment_method in {
-        "payphone", "nuvei", "card", "credit_card", "tarjeta"
+        "payphone", "paypal", "nuvei", "card", "credit_card", "tarjeta"
     } else 30.0
     goods_total = merchandise_total(order)
     discount_percent = float(getattr(order, "discount_percent", 0) or 0)
@@ -551,6 +551,8 @@ def order_to_dict(order: models.MarketplaceOrder):
         "currency": order.currency,
         "payment_method": order.payment_method,
         "payment_status": order.payment_status,
+        "paypal_capture_id": (json.loads(order.raw_payment_payload or "{}").get("paypal", {}).get("capture")
+                              if payment_method == "paypal" else None),
         "status": order.status,
         "whatsapp_message": order.whatsapp_message,
         "payphone_transaction_id": order.payphone_transaction_id,
@@ -847,7 +849,7 @@ def credit_marketplace_doctor_if_paid(db: Session, order, sync_wallet: bool = Tr
 
     payment_method = (getattr(order, "payment_method", "") or "").strip().lower()
     is_card_payment = payment_method in {
-        "payphone", "nuvei", "card", "credit_card", "tarjeta"
+        "payphone", "paypal", "nuvei", "card", "credit_card", "tarjeta"
     }
     applied_rate_bps = 2200 if is_card_payment else 3000
     gross_commission_cents = int(round(sale_cents * applied_rate_bps / 10000))
@@ -1344,12 +1346,8 @@ def delete_product(
     }
 
 
-@router.post("/orders", description=BILLING_RULE + " Al crear el pedido se envía un único aviso interno Nuevo pedido.")
-def create_marketplace_order(
-    payload: MarketplaceOrderCreate,
-    db: Session = Depends(get_db),
-    buyer: Annotated[Optional[models.User], Depends(get_checkout_user)] = None,
-):
+def reserve_marketplace_order(payload, db, buyer, *, channel):
+    """Shared checkout. The caller owns commit, notifications and provider state."""
     validate_shipping_channel(payload.city, payload.payment_method.strip().lower())
     consent = checkout_consent(payload.checkout_privacy_version)
     if not payload.items:
@@ -1413,7 +1411,7 @@ def create_marketplace_order(
     discount_amount, total = pharmacy_amounts(subtotal, discount_percent, locked_cents=sum(locked_by_product.values()))
     validate_pharmacy_billing(total, payload)
     shipping_fee, total = pharmacy_shipping(total, payload.checkout_total_cents, payload.city)
-    if payload.payment_method != "whatsapp":
+    if payload.payment_method != channel:
         raise HTTPException(422, "Elige el canal de pago correspondiente.")
     debits = check_inventory(db, [(line["product"], line["quantity"]) for line in order_items_data], consume=True)
 
@@ -1478,6 +1476,16 @@ def create_marketplace_order(
         db.add(order_item)
 
     db.flush()
+    return order
+
+
+@router.post("/orders", description=BILLING_RULE + " Al crear el pedido se envía un único aviso interno Nuevo pedido.")
+def create_marketplace_order(
+    payload: MarketplaceOrderCreate,
+    db: Session = Depends(get_db),
+    buyer: Annotated[Optional[models.User], Depends(get_checkout_user)] = None,
+):
+    order = reserve_marketplace_order(payload, db, buyer, channel="whatsapp")
     order.whatsapp_message = build_marketplace_whatsapp_message(order)
 
     db.commit()
@@ -1599,7 +1607,7 @@ def reverse_pharmacy_order(db, order, payload, actor):
                     {"product_id":line.product_id,"quantity":line.quantity} for line in order.items]}
             if not restore_pharmacy_reservation(db,ledger):
                 raise HTTPException(409,"No se pudo reconciliar el movimiento original. No se modificó el pedido.")
-        was_paid = order.payment_status == "paid"
+        was_paid = order.payment_status in {"paid", "provider_review"}
         order.status = target
         order.payment_status = "refund_pending" if was_paid else "not_confirmed"
         order.admin_verified = False
@@ -1631,6 +1639,12 @@ def update_order_by_pharmacy_admin(
     if not order:
         raise HTTPException(status_code=404, detail="Orden no encontrada")
 
+    if order.payment_method == "paypal":
+        if order.payment_status in {"capturing", "provider_pending"}:
+            raise HTTPException(409, "PayPal aún está procesando este pago. Espera el resultado antes de modificar el pedido.")
+        if payload.status in {"approved", "admin_approved"} and not order.admin_verified:
+            if order.payment_status != "provider_review":
+                raise HTTPException(409, "PayPal aún no ha confirmado el cobro.")
     # A reversal is an operator decision, never a callback or a bank refund.
     if payload.status in {"cancelled","returned","refunded"}:
         return reverse_pharmacy_order(db, order, payload, current_user.id)

@@ -17,8 +17,8 @@ TEAL="015850"; INK="16352F"; MINT="E8F4F1"; GOLD="FFAC28"
 USD='"$"#,##0.00'; PCT='0.0%'; DT='dd/mm/yyyy hh:mm'
 FIELDS={
  'Canales':(['Canal','Pedidos','Ventas USD','% pedidos','% ventas','Ticket medio USD','Pedidos anteriores','Ventas anteriores USD','Crec. pedidos','Crec. ventas'],{2:USD,3:PCT,4:PCT,5:USD,7:USD,8:PCT,9:PCT}),
- 'Evolución':(['Período','Pedidos WhatsApp','WhatsApp USD','Pedidos PayPhone','PayPhone USD','Pedidos totales','Total USD'],{2:USD,4:USD,6:USD}),
- 'Productos':(['Producto','Presentaciones vendidas','Ventas USD','Cant. WhatsApp','WhatsApp USD','Cant. PayPhone','PayPhone USD'],{2:USD,4:USD,6:USD}),
+ 'Evolución':(['Período','Pedidos WhatsApp','WhatsApp USD','Pedidos PayPhone','PayPhone USD','Pedidos totales','Total USD','Pedidos PayPal','PayPal USD'],{2:USD,4:USD,6:USD,8:USD}),
+ 'Productos':(['Producto','Presentaciones vendidas','Ventas USD','Cant. WhatsApp','WhatsApp USD','Cant. PayPhone','PayPhone USD','Cant. PayPal','PayPal USD'],{2:USD,4:USD,6:USD,8:USD}),
  'Pedidos':(['Confirmación (Ecuador)','Pedido','Canal','Subtotal USD','Descuento USD','Total USD','Envío USD'],{0:DT,3:USD,4:USD,5:USD,6:USD}),
  'Ventas':(['Confirmación (Ecuador)','Pedido','Canal','Producto al vender','Presentación','Cantidad','Precio unitario USD','Antes de descuento USD','Venta con descuento USD','Cantidad base','Unidad'],{0:DT,6:USD,7:USD,8:USD}),
  'Inventario':(['Producto','Categoría','Presentaciones','Unidad','Presentaciones vendidas','Cantidad base vendida','Saldo disponible al corte'],{}),
@@ -116,7 +116,7 @@ def export_pdf(r):
         canvas.setFont('Helvetica',8);canvas.drawString(42,17,f"Administración Farmacia   ·   Ecuador continental   ·   Corte {r['at']:%d/%m/%Y %H:%M}");canvas.drawRightString(page[0]-42,17,str(document.page))
     heading('Ventas e inventario',description(r))
     table(['Pedidos confirmados','Ventas después de descuento','Variación de ventas'],[[r['count'],money(r['amount']),pct(r['growth']) if r['growth'] is not None else 'Sin base de comparación']],[1,1,1])
-    flow.append(Spacer(1,16));heading('WhatsApp y PayPhone','Los pedidos se cuentan una sola vez. Cada porcentaje usa el total del período.')
+    flow.append(Spacer(1,16));heading('WhatsApp, PayPhone y PayPal','Los pedidos se cuentan una sola vez. Cada porcentaje usa el total del período.')
     table(['Canal','Pedidos','Ventas USD','% pedidos','% ventas','Ticket medio','Crec. pedidos','Crec. ventas'],[[x[0],x[1],money(x[2]),pct(x[3]),pct(x[4]),money(x[5]) if x[5] is not None else '—',pct(x[8]),pct(x[9])] for x in r['channels']],[1.3,.8,1,1,1,1,1,1])
     flow.append(Spacer(1,12));flow.append(para('Ingresos por canal · USD',11,TEAL,True));flow.append(graph([x[0] for x in r['channels']],[x[2] for x in r['channels']],money))
     flow.append(para('Las ventas se asignan a la fecha de confirmación manual. Los movimientos posteriores se informan por separado. Los pedidos de prueba anteriores a la apertura están excluidos.',9))
@@ -128,12 +128,12 @@ def export_pdf(r):
     for i,v in enumerate(vals):
         if v:d.add(Rect(64+i*bw,20,max(.5,bw*.72),56*v/maximum,fillColor=C('#'+TEAL),strokeColor=None))
     d.add(String(64,4,trend[0][0],fontSize=8));d.add(String(width-20,4,trend[-1][0],fontSize=8,textAnchor='end'));flow.append(d)
-    table(FIELDS['Evolución'][0],[[x[0],x[1],money(x[2]),x[3],money(x[4]),x[5],money(x[6])] for x in trend],[1.2,1,1,1,1,1,1])
+    table(FIELDS['Evolución'][0],[[x[0],x[1],money(x[2]),x[3],money(x[4]),x[5],money(x[6]),x[7],money(x[8])] for x in trend],[1.3]+[1]*8)
     flow.append(PageBreak());heading('Productos más vendidos','La cantidad corresponde a presentaciones. El importe incluye la parte del descuento que corresponde a cada producto.')
     for title_,ix,fmt in [('Por presentaciones vendidas',1,str),('Por importe de ventas',2,money)]:
         top=sorted(r['products'],key=lambda x:-x[ix])[:5]
         flow.append(KeepTogether([para(title_,11,TEAL,True),graph([x[0] for x in top],[x[ix] for x in top],fmt) if top else para('Sin ventas confirmadas.',9),Spacer(1,10)]))
-    table(FIELDS['Productos'][0],[[x[0],x[1],money(x[2]),x[3],money(x[4]),x[5],money(x[6])] for x in r['products']],[2.4,1,1,1,1,1,1])
+    table(FIELDS['Productos'][0],[[x[0],x[1],money(x[2]),x[3],money(x[4]),x[5],money(x[6]),x[7],money(x[8])] for x in r['products']],[2.4]+[1]*8)
     flow.append(PageBreak());heading('Detalle de ventas','Importe por línea después de descuentos. El Excel incluye además el subtotal y descuento de cada pedido.')
     table(['Confirmación','Pedido','Canal','Producto / presentación','Cantidad','Importe','Cantidad base'],[[x[0].strftime('%d/%m/%y %H:%M'),x[1],x[2],x[3],x[5],money(x[8]),f'{x[9]} {x[10]}' if x[9] is not None else 'Sin dato'] for x in r['detail']],[1.15,1.7,.9,2.8,.6,.9,1])
     flow.append(Spacer(1,14));heading('Devoluciones y cancelaciones','Movimientos por su fecha. Un reembolso puede corresponder a una devolución ya listada. Los importes de esta tabla no se suman a las ventas.')

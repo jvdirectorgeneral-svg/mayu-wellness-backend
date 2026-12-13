@@ -12,7 +12,7 @@ from pharmacy_stock_launch import KEY
 from pharmacy_stock_catalog import uses_legacy
 
 EC = ZoneInfo("America/Guayaquil")
-CHANNEL = {"whatsapp":"WhatsApp","payphone":"PayPhone"}
+CHANNEL = {"whatsapp":"WhatsApp","payphone":"PayPhone","paypal":"PayPal"}
 UNITS = {"capsule":"cápsulas","g":"g","ml":"ml","unit":"unidades"}
 REVERSED = {"returned":"Devolución","cancelled":"Cancelación","refunded":"Reembolso"}
 
@@ -75,7 +75,7 @@ def build(db, since=None, until=None, clock=None):
         (O.admin_verified_at>=lo)&(O.admin_verified_at<hi),O.id.in_(reversals))).options(
         selectinload(O.items),selectinload(O.tracking_history)).order_by(O.admin_verified_at,O.id)).all()
     channels={c:[0,0,0,0] for c in CHANNEL.values()} # current count / cents, previous count / cents
-    trend=defaultdict(lambda:[0,0,0,0])
+    trend=defaultdict(lambda:[0,0] * len(CHANNEL))
     by_month=n>92
     fmt='%Y-%m' if by_month else '%Y-%m-%d'
     d=start
@@ -98,7 +98,7 @@ def build(db, since=None, until=None, clock=None):
                 channels[chan][2]+=1;channels[chan][3]+=total
             continue
         channels[chan][0]+=1;channels[chan][1]+=total
-        ti=0 if chan=='WhatsApp' else 2; trend[od.strftime(fmt)][ti]+=1; trend[od.strftime(fmt)][ti+1]+=total
+        ti=2 * list(channels).index(chan); trend[od.strftime(fmt)][ti]+=1; trend[od.strftime(fmt)][ti+1]+=total
         shipping = (raw.get("marketplace") or {}).get("shipping_fee") or 0
         summaries.append([when,o.order_code,chan,cents(o.subtotal)/100,cents(o.discount_amount)/100,total/100,shipping])
         items=sorted(o.items,key=lambda x:x.id)
@@ -122,14 +122,14 @@ def build(db, since=None, until=None, clock=None):
         rows.append([ch,num,money/100,num/cnt if cnt else None,money/gross if gross else None,
                      money/100/num if num else None,pnum if comparable else None,pmoney/100 if comparable else None,
                      change(num,pnum,comparable),change(money,pmoney,comparable)])
-    rproducts=defaultdict(lambda:[0,0,0,0])
+    rproducts=defaultdict(lambda:[0,0] * len(CHANNEL))
     for (key,name,ch),(qty,money) in ranking.items():
-        i=0 if ch=='WhatsApp' else 2
+        i=2 * list(channels).index(ch)
         rproducts[(name,key)][i]+=qty;rproducts[(name,key)][i+1]+=money
-    ranks=[[k[0],v[0]+v[2],(v[1]+v[3])/100,v[0],v[1]/100,v[2],v[3]/100] for k,v in rproducts.items()]
+    ranks=[[k[0],sum(v[::2]),sum(v[1::2])/100,v[0],v[1]/100,v[2],v[3]/100,v[4],v[5]/100] for k,v in rproducts.items()]
     return dict(start=start,end=end,previous=prev,base=comparable,at=at,launched=launched,count=cnt,amount=gross/100,
       growth=change(gross,sum(x[3] for x in channels.values()),comparable), channels=rows,
-      trend=[[k,v[0],v[1]/100,v[2],v[3]/100,v[0]+v[2],(v[1]+v[3])/100] for k,v in sorted(trend.items())],
+      trend=[[k,v[0],v[1]/100,v[2],v[3]/100,sum(v[::2]),sum(v[1::2])/100,v[4],v[5]/100] for k,v in sorted(trend.items())],
       products=sorted(ranks,key=lambda x:(-x[1],-x[2],x[0])),orders=summaries,detail=detail,
       events=sorted(events,key=lambda x:x[:2]),stock=[[s['name'],s['category'],', '.join(s['formats']),s['unit'],s['sold'],s['base'],s['balance']]
                    for s in sorted(inventory.values(),key=lambda x:(x['category'],x['name']))])
