@@ -65,9 +65,11 @@ def build(db, since=None, until=None, clock=None):
             name,unit,size,balance=pool.name,UNITS.get(pool.unit,pool.unit),v.amount,pool.balance
         else:
             key=('producto',p.id);name=p.name;unit='unidades';size=1;balance=p.stock
+        productmeta[p.id]=(key,size,p.presentation or '—')
+        if p.archived_at is not None:
+            continue
         if key not in inventory:inventory[key]=dict(name=name,category=p.category_rel.name if p.category_rel else '',unit=unit,balance=balance,formats=[],sold=0,base=0)
         if p.presentation and p.presentation not in inventory[key]['formats']:inventory[key]['formats'].append(p.presentation)
-        productmeta[p.id]=(key,size,p.presentation or '—')
     reversals=select(H.marketplace_order_id).where(H.status.in_(list(REVERSED)),H.created_at>=utc_start(start),H.created_at<hi)
     orders=db.scalars(select(O).where(O.admin_verified_at!=None,O.payment_method.in_(tuple(CHANNEL)),or_(
         (O.admin_verified_at>=lo)&(O.admin_verified_at<hi),O.id.in_(reversals))).options(

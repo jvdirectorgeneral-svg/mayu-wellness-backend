@@ -247,7 +247,10 @@ def check_inventory(db, lines, *, consume=False):
         if type(quantity) is not int or quantity <= 0:
             raise HTTPException(400, "Cantidad de producto inválida")
         quantities[product.id] += quantity
-    q = db.query(models.MarketplaceProduct).filter(models.MarketplaceProduct.id.in_(quantities)).order_by(models.MarketplaceProduct.id)
+    q = db.query(models.MarketplaceProduct).filter(
+        models.MarketplaceProduct.id.in_(quantities),
+        models.MarketplaceProduct.archived_at.is_(None),
+    ).order_by(models.MarketplaceProduct.id)
     products = (q.with_for_update() if consume else q).populate_existing().all()
     if len(products) != len(quantities):
         raise HTTPException(409, "Cambió el catálogo. Vuelve a revisar tu carrito.")
@@ -307,7 +310,7 @@ def configure_stock_pool(payload: StockPoolInput, db: Session = Depends(get_db),
            for v in payload.presentations):
         raise HTTPException(status_code=400, detail="Contenido por presentación inválido")
     products = db.query(models.MarketplaceProduct).filter(
-        models.MarketplaceProduct.id.in_(ids)
+        models.MarketplaceProduct.id.in_(ids), models.MarketplaceProduct.archived_at.is_(None)
     ).order_by(models.MarketplaceProduct.id).with_for_update().all()
     if len(products) != len(ids) or any(p.stock_presentation for p in products):
         raise HTTPException(status_code=409, detail="Presentación inexistente o ya vinculada")
@@ -413,7 +416,7 @@ def set_bulk_stock_balances(
     pool_ids = [key for kind, key in changes if kind == "pool"]
     product_ids = [key for kind, key in changes if kind == "product"]
     products = db.query(models.MarketplaceProduct).filter(
-        models.MarketplaceProduct.id.in_(product_ids)
+        models.MarketplaceProduct.id.in_(product_ids), models.MarketplaceProduct.archived_at.is_(None)
     ).order_by(models.MarketplaceProduct.id).with_for_update().all()
     pools = db.query(models.MarketplaceStockPool).filter(
         models.MarketplaceStockPool.id.in_(pool_ids)
@@ -1113,6 +1116,7 @@ def delete_category(
     current_user: models.User = Depends(get_current_user),
 ):
     require_pharmacy_admin(current_user)
+    catalog_lock(db)
 
     category = (
         db.query(models.MarketplaceCategory)
@@ -1125,7 +1129,8 @@ def delete_category(
 
     has_products = (
         db.query(models.MarketplaceProduct)
-        .filter(models.MarketplaceProduct.category_id == category_id)
+        .filter(models.MarketplaceProduct.category_id == category_id,
+                models.MarketplaceProduct.archived_at.is_(None))
         .first()
     )
 
@@ -1151,6 +1156,7 @@ def get_public_products(
     db: Session = Depends(get_db),
 ):
     query = db.query(models.MarketplaceProduct).options(selectinload(models.MarketplaceProduct.stock_presentation).selectinload(models.MarketplaceStockPresentation.pool), selectinload(models.MarketplaceProduct.category_rel)).filter(models.MarketplaceProduct.active == True)
+    query = query.filter(models.MarketplaceProduct.archived_at.is_(None))
 
     if category_id:
         query = query.filter(models.MarketplaceProduct.category_id == category_id)
@@ -1173,6 +1179,7 @@ def get_admin_products(
 
     products = (
         db.query(models.MarketplaceProduct).options(selectinload(models.MarketplaceProduct.stock_presentation).selectinload(models.MarketplaceStockPresentation.pool), selectinload(models.MarketplaceProduct.category_rel))
+        .filter(models.MarketplaceProduct.archived_at.is_(None))
         .order_by(models.MarketplaceProduct.id.desc())
         .all()
     )
@@ -1249,7 +1256,7 @@ def update_product(
     catalog_lock(db)
     product = (
         db.query(models.MarketplaceProduct)
-        .filter(models.MarketplaceProduct.id == product_id)
+        .filter(models.MarketplaceProduct.id == product_id, models.MarketplaceProduct.archived_at.is_(None))
         .first()
     )
 
@@ -1302,24 +1309,29 @@ def update_product(
     }
 
 
-@router.delete("/products/{product_id}")
+@router.delete("/products/{product_id}", description="Retira la presentación del catálogo y conserva los pedidos y las reservas anteriores.")
 def delete_product(
     product_id: int,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     require_pharmacy_admin(current_user)
+    catalog_lock(db)
 
     product = (
         db.query(models.MarketplaceProduct)
         .filter(models.MarketplaceProduct.id == product_id)
+        .with_for_update()
         .first()
     )
 
     if not product:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
 
-    db.delete(product)
+    # Orders and reservations can still need this SKU and its inventory binding.
+    if product.archived_at is None:
+        product.archived_at = datetime.utcnow()
+        product.active = False
     db.commit()
 
     return {

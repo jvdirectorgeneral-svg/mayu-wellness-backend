@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from database import Base
-from marketplace import (check_inventory, get_admin_products, inventory_stock, product_to_dict, BulkStockInput,
+from marketplace import (check_inventory, delete_product, get_admin_products, get_public_products, inventory_stock, product_to_dict, BulkStockInput,
                          set_bulk_stock_balances)
 from pharmacy_stock_catalog import migrate_packaged_products, reconcile, family, Pool, Product, Variant
 from pharmacy_stock_release import restore_pharmacy_reservation
@@ -33,6 +33,33 @@ class CatalogTests(unittest.TestCase):
     def count(self,p,n,old=None):
         set_bulk_stock_balances(BulkStockInput(changes=[dict(id=p.stock_presentation.pool_id,
              kind='pool',expected=old,balance=n)]),self.db,self.admin)
+
+    def test_remove_one_presentation_with_pending_reservation(self):
+        first = self.p("Polvo de prueba", "10 g", 2)
+        other = self.p("Polvo de prueba", "20 g", 2)
+        hidden = self.p("Otra fórmula", "10 g", 2)
+        hidden.active = False
+        self.db.commit()
+        reconcile(self.db)
+        self.db.commit()
+        self.count(first, 100)
+        debits = check_inventory(self.db, [(first, 2)], consume=True)
+        self.db.commit()
+        with self.assertRaises(HTTPException) as forbidden:
+            delete_product(first.id, self.db, SimpleNamespace(role="member", is_active=True))
+        self.assertEqual(forbidden.exception.status_code, 403)
+        delete_product(first.id, self.db, self.admin)
+        stamp = first.archived_at
+        delete_product(first.id, self.db, self.admin)
+        self.assertEqual(first.archived_at, stamp)
+        self.assertEqual({row["id"] for row in get_admin_products(self.db, self.admin)["items"]}, {other.id, hidden.id})
+        self.assertEqual({row["id"] for row in get_public_products(db=self.db)["items"]}, {other.id})
+        with self.assertRaises(HTTPException):
+            check_inventory(self.db, [(first, 1)], consume=True)
+        self.assertEqual(other.stock_presentation.pool.balance, 80)
+        restore_pharmacy_reservation(self.db, dict(inventory_reserved=True, inventory_debits=debits))
+        self.db.commit()
+        self.assertEqual(other.stock_presentation.pool.balance, 100)
 
     def test_sealed_blends_are_individual_products_and_old_reservations_return_packages(self):
         self.db.add(models.MarketplaceCategory(id=9,name="Mezclas de aceites esenciales"))

@@ -68,7 +68,7 @@ def reconcile(db, only_key=None, new_id=None):
         meta = family(product)
         if product.stock_presentation:
             pool_families[product.stock_presentation.pool_id].add(meta[0] if meta else None)
-        if meta and (only_key is None or only_key == meta[0]):
+        if product.archived_at is None and meta and (only_key is None or only_key == meta[0]):
             groups[meta[0]].append((product, meta))
     for key, rows in groups.items():
         missing = [(p, m) for p, m in rows if p.stock_presentation is None]

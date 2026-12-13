@@ -48,6 +48,7 @@ Base.metadata.create_all(bind=engine)
 # marketing tables before CRM fields were added.
 with engine.begin() as connection:
     for statement in (
+        "ALTER TABLE marketplace_products ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP",
         "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS catalog_key VARCHAR",
         "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS opening_reference INTEGER",
         "ALTER TABLE marketplace_stock_pools ADD COLUMN IF NOT EXISTS packaged_product_id INTEGER",

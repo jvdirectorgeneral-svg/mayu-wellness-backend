@@ -1259,6 +1259,7 @@ class MarketplaceProduct(Base):
     id = Column(Integer, primary_key=True, index=True)
 
     name = Column(String, nullable=False, index=True)
+    archived_at = Column(DateTime, nullable=True)
     category_id = Column(
         Integer,
         ForeignKey("marketplace_categories.id"),
