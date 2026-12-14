@@ -1631,14 +1631,38 @@ def pharmacy_purchase_complete(order_code=None):
                         headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
-def pharmacy_review_page(reference):
+def pharmacy_review_page(reference, *, allow_inquiry=False):
     template = (_CHECKOUT_TEMPLATES / "pharmacy_manual_review.html").read_text()
-    return HTMLResponse(template.replace("{{order}}",html.escape(str(reference))).replace("{{catalog}}",window.PUBLIC_MARKETPLACE),
+    inquiry = ""
+    if allow_inquiry:
+        url = html.escape(pharmacy_advisor_url(reference, verify_only=True), quote=True)
+        inquiry = f'<p><a rel="noreferrer" href="{url}">¿Problemas con PayPhone? Consultar por WhatsApp</a></p>'
+    return HTMLResponse(template.replace("{{inquiry}}", inquiry).replace("{{order}}",html.escape(str(reference))).replace("{{catalog}}",window.PUBLIC_MARKETPLACE),
                         headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 
-def pharmacy_failed_page():
+def pharmacy_advisor_url(reference, *, amount=None, verify_only=False):
+    # The public return may repeat the reference, never the private reservation
+    # URL or customer details. A chat does not create an order or move stock.
+    total = f" · Total USD {amount:.2f}" if amount is not None else ""
+    request = (
+        "Tuve un problema con PayPhone y quisiera continuar por WhatsApp. ¿Puede verificar primero si hubo un cobro?"
+        if verify_only else
+        "No pude completar el pago con PayPhone y quiero pagar por WhatsApp. "
+        "Por favor, verifique primero que no haya un cobro y que haya disponibilidad. "
+        "Solo si corresponde, envíeme el código QR o los datos de la cuenta para pagar."
+    )
+    message = f"Hola, quisiera hablar con una asesora de Farmacia Mayu. Referencia {reference}{total}. {request}"
+    return "https://wa.me/593960245139?text=" + quote(message, safe="")
+
+
+def pharmacy_failed_page(reference=None):
+    action = ""
+    if reference:
+        url = html.escape(pharmacy_advisor_url(reference), quote=True)
+        action = f'<a class="advisor" rel="noreferrer" href="{url}">Continuar por WhatsApp con una asesora</a>'
     return HTMLResponse((_CHECKOUT_TEMPLATES / "pharmacy_payment_failed.html").read_text()
+                        .replace("{{advisor}}", action)
                         .replace("{{catalog}}", window.PUBLIC_MARKETPLACE),
                         headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
@@ -1672,12 +1696,16 @@ def payphone_response(
         if get_original_payment_payload(payment).get("checkout_window"):
             # Links use the Sale lookup. Visiting a return URL is not a payment decision.
             order = pharmacy_order_for_payment(db, payment)
-            if payment.status in {"provider_failed", "not_confirmed", window.EXPIRED} or (
-                    order and order.status in {"cancelled", "returned", "refunded"}):
+            if order and order.status in {"cancelled", "returned", "refunded"}:
                 return pharmacy_failed_page()
             if order and order.admin_verified and order.payment_status == "paid":
                 return pharmacy_purchase_complete(order.order_code)
-            return pharmacy_review_page(clientTransactionId)
+            if (payment.status in {"provider_failed", "not_confirmed", window.EXPIRED}
+                    and not (payment.paid_at or payment.admin_verified or payment.order_id or order)
+                    and not json.loads(payment.raw_payload).get("approval_after_decline")):
+                return pharmacy_failed_page(clientTransactionId)
+            return pharmacy_review_page(clientTransactionId, allow_inquiry=(
+                payment.status in {"pending", "failed"} and not (order or payment.paid_at or payment.admin_verified or payment.order_id)))
         # Provider evidence is only advisory. A transient error must not change a decision.
         try:
             evidence = confirm_payphone_button_transaction(id, clientTransactionId)
@@ -1698,7 +1726,10 @@ def payphone_response(
             elif payment.status != "provider_review" and str(evidence.get("transactionStatus","")).lower() in {"canceled","cancelled","rejected"}:
                 payment.status = "provider_failed"
             db.commit()
-        return pharmacy_review_page(clientTransactionId)
+        if payment.status == "provider_failed" and not (order or payment.paid_at or payment.admin_verified or payment.order_id):
+            return pharmacy_failed_page(clientTransactionId)
+        return pharmacy_review_page(clientTransactionId, allow_inquiry=(
+            payment.status in {"pending", "failed"} and not (order or payment.paid_at or payment.admin_verified or payment.order_id)))
     confirmation = confirm_payphone_button_transaction(id, clientTransactionId)
     if not is_payphone_paid(confirmation):
         previous_payload = payment.raw_payload
@@ -1770,8 +1801,12 @@ def pharmacy_reservation_status(payment_id: int, key: str = Form(..., max_length
     waiting = p.status == window.WAITING and not (p.paid_at or p.admin_verified or p.order_id)
     started = p.status == "pending" and bool(checkout.get("attempted_at"))
     outcome = "pending"
-    if waiting:
-        title, msg = "Inicia tu pago", "Tienes 15 minutos desde que se creó la reserva para iniciar el pago. Si no lo inicias, los productos volverán al inventario."
+    advisor = None
+    late_approval = p.status in {"not_confirmed", window.EXPIRED} and json.loads(p.raw_payload).get("approval_after_decline")
+    if late_approval:
+        title, msg = "Pago en revisión", "Mayu está revisando un posible cobro. No vuelvas a pagar."
+    elif waiting:
+        title, msg = "Inicia tu pago", "Tienes 15 minutos desde que se creó la reserva para iniciar el pago. Si no lo inicias, los productos volverán al inventario. Si PayPhone muestra un error, vuelve a la pestaña de Mayu para continuar por WhatsApp."
     elif started:
         title, msg = "Pago iniciado", "Puedes continuar con el pago con tarjeta. Si ya pagaste, vuelve al Marketplace."
     elif p.status == window.EXPIRED:
@@ -1796,7 +1831,11 @@ def pharmacy_reservation_status(payment_id: int, key: str = Form(..., max_length
             title, msg = "Pago en revisión", "Administración comprobará el pago."
     else:
         title, msg = "Pago no confirmado", "Esta reserva ya no está disponible para pagar."
+    if (p.status in {window.WAITING, "pending", "failed", "provider_failed", "not_confirmed", window.EXPIRED}
+            and not (late_approval or p.paid_at or p.admin_verified or p.order_id)):
+        advisor = pharmacy_advisor_url(p.paypal_order_id, amount=p.amount, verify_only=outcome != "declined")
     return {"outcome": outcome, "title": title, "message": msg, "reference": p.paypal_order_id,
+            "advisor_url": advisor, "retryable_decline": p.status == "provider_failed",
             "amount": f"{p.amount:.2f}", "can_start": waiting or started, "started": started,
             "remaining_seconds": max(0, math.ceil((p.created_at + window.WINDOW - window.utcnow()).total_seconds())) if waiting else None}
 
@@ -1823,9 +1862,14 @@ def start_pharmacy_reservation(payment_id: int, key: str = Form(..., max_length=
                 raise HTTPException(502, "PayPhone no devolvió un enlace de pago.")
         except (HTTPException, ValueError):
             db.rollback()
+            advisor = html.escape(pharmacy_advisor_url(p.paypal_order_id, amount=p.amount), quote=True)
             return HTMLResponse('<html lang="es"><meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<meta charset="utf-8"><style>body{max-width:32rem;margin:10vh auto;padding:1rem;font:1rem/1.5 system-ui;color:#163830}'
+                'a{display:block;padding:1rem;color:#015850}a:first-of-type{border-radius:1rem;background:#015850;color:white}</style>'
                 '<h1>No se pudo abrir PayPhone</h1><p>No se ha entregado un enlace de pago.</p>'
-                f'<a href="{html.escape(back, quote=True)}">Volver a mi reserva</a></html>',status_code=503)
+                f'<a rel="noreferrer" href="{advisor}">Continuar por WhatsApp con una asesora</a>'
+                f'<a href="{html.escape(back, quote=True)}">Volver a mi reserva</a></html>',status_code=503,
+                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
         checkout["attempted_at"] = now.isoformat() + "Z"
         original["checkout_window"] = checkout
         original["payphone"] = data

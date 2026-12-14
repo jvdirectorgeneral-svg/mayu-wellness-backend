@@ -6,7 +6,7 @@ from pharmacy_checkout_privacy import VERSION
 from contextlib import ExitStack
 from datetime import timedelta
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 
@@ -91,6 +91,53 @@ class CheckoutWindowTests(unittest.TestCase):
         self.assertFalse(self.reconcile(4800, self.sale()))
         self.assertTrue(api.admin_decline_pharmacy_payphone_payment(self.id,self.db,self.user)["already_declined"])
         self.assertEqual(self.balances(), (7,100))
+
+    def test_advisor_handoff_does_not_create_orders_or_repeat_stock_debit(self):
+        def status():
+            return api.pharmacy_reservation_status(self.id, self.key, self.db)
+
+        def message(result):
+            url = urlsplit(result["advisor_url"])
+            self.assertEqual((url.scheme, url.netloc, url.path), ("https", "wa.me", "/593960245139"))
+            body = parse_qs(url.query)["text"][0]
+            self.assertIn(self.ref, body)
+            self.assertIn("USD 17.00", body)
+            for private in [self.key, "demo@example.invalid", "/reservas/", "example.invalid/pay"]:
+                self.assertNotIn(private, body)
+            return body
+
+        with self.assertRaises(HTTPException):
+            api.pharmacy_reservation_status(self.id, "invalid", self.db)
+        self.start_link()
+        self.assertNotIn("QR", message(status()))
+        pending = api.payphone_response(123, self.ref, db=self.db).body.decode()
+        self.assertIn("Consultar por WhatsApp", pending)
+        self.assertNotIn("QR", pending)
+        self.reconcile(1, self.sale())
+        self.assertTrue(status()["retryable_decline"])
+        self.assertIn("QR", message(status()))
+        self.assertIn("WhatsApp", message(status()))
+        public = api.payphone_response(123, self.ref, db=self.db).body.decode()
+        self.assertIn("Continuar por WhatsApp", public)
+        self.assertNotIn(self.key, public)
+        self.assertNotIn("17.00", public)
+        self.assertEqual(self.balances(), (4,80))
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(), 0)
+        self.reconcile(4261, self.sale())
+        self.assertFalse(status()["retryable_decline"])
+        self.assertIn("disponibilidad", message(status()))
+        self.assertEqual(self.balances(), (7,100))
+        api.record_late_payment(self.db, self.p, 321)
+        self.assertIsNone(status()["advisor_url"])
+        self.assertNotIn("Continuar por WhatsApp", api.payphone_response(123, self.ref, db=self.db).body.decode())
+
+    def test_no_payment_offer_after_debit_or_review(self):
+        self.start_link()
+        self.reconcile(1, self.sale())
+        self.reconcile(40, self.sale(statusCode=3, transactionStatus="Approved", transactionId=456))
+        self.assertEqual(self.p.status, "provider_review")
+        self.assertIsNone(api.pharmacy_reservation_status(self.id,self.key,self.db)["advisor_url"])
+        self.assertNotIn("wa.me", api.payphone_response(123, self.ref, db=self.db).body.decode())
 
     def test_ambiguous_or_mismatched_receipt_preserves_reservation(self):
         self.start_link()
@@ -177,7 +224,10 @@ class CheckoutWindowTests(unittest.TestCase):
 
     def test_provider_unavailable_no_link_delivered(self):
         self.provider.side_effect=HTTPException(503)
-        self.assertEqual(api.start_pharmacy_reservation(self.id,self.key,self.db).status_code,503)
+        response = api.start_pharmacy_reservation(self.id,self.key,self.db)
+        self.assertEqual(response.status_code,503)
+        self.assertIn("Continuar por WhatsApp", response.body.decode())
+        self.assertEqual(response.headers["referrer-policy"], "no-referrer")
         self.assertEqual(self.p.status,window.WAITING)
         self.assertEqual(self.sweep(910),1)
 
