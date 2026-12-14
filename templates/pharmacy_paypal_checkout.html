@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Pago de tu pedido · Marketplace Mayu</title>
+  <style nonce="__NONCE__">
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.45 system-ui, sans-serif; color: #16181b; background: white; }
+    header { background: #f0f2f7; }
+    section, main { margin: auto; padding: 20px 16px; max-width: 500px; }
+    section { min-height: 150px; }
+    h1, #amount { font-size: 20px; line-height: 1.3; font-weight: 600; margin: 0; }
+    h2 { font-size: 16px; margin: 0; padding-bottom: 9px; border-bottom: 1px solid #ddd; }
+    p { margin: 0; }
+    #reference { overflow-wrap: anywhere; font-size: 14px; color: #535a62; margin-top: 10px; }
+    #summary p { margin: 8px 0 20px; display: flex; justify-content: space-between; font-size: 14px; }
+    #walletTitle, #cardTitle, footer { font-size: 14px; text-align: center; color: #505760; }
+    #walletTitle { margin-bottom: 12px; }
+    #cardTitle { margin: 12px 0 13px; }
+    #cardTitle:not([hidden]) { display: flex; align-items: center; gap: 10px; }
+    #cardTitle::before, #cardTitle::after { content: ""; flex: 1; height: 1px; background: #a8adb3; }
+    #message:not(:empty) { margin: 20px 0; }
+    a { color: #005852; display: inline-block; padding: 12px 0; font-weight: 600; }
+    #fallback, button { width: 100%; text-align: center; background: #ffcf55; color: #122745;
+      font: 600 16px system-ui; padding: 14px; border: 0; border-radius: 5px; cursor: pointer; }
+    [hidden] { display: none !important; }
+    footer { margin: 18px auto; }
+  </style>
+</head>
+<body>
+<header><section>
+  <h1>Marketplace Mayu</h1>
+  <p id="amount"></p><p id="reference"></p>
+</section></header>
+<main>
+  <div id="summary" hidden>
+    <h2>Resumen del pedido</h2>
+    <p><strong>Total</strong><strong id="total"></strong></p>
+  </div>
+  <div id="choices" hidden>
+    <div id="walletTitle" hidden>Opciones de pago exprés</div>
+    <div id="wallet"></div>
+    <div id="cardTitle" hidden>o pagar con tarjeta</div>
+    <div id="card"></div>
+  </div>
+  <p id="message" role="status" aria-live="polite">Consultando tu pedido…</p>
+  <a id="fallback" hidden rel="noreferrer">Continuar en PayPal</a>
+  <button id="retry" type="button" hidden>Consultar de nuevo</button>
+  <noscript>Activa JavaScript para consultar las formas de pago.</noscript>
+  <footer>
+    <a id="back" href="https://mayuecuador.com/marketplacemayu/">Volver al Marketplace Mayu</a>
+  </footer>
+</main>
+<script nonce="__NONCE__">
+(() => {
+  'use strict';
+  const el = id => document.getElementById(id);
+  const nonce = document.currentScript.nonce;
+  // Remove the reservation key from the address before loading third-party code.
+  const key = location.hash.slice(1) || history.state?.reservation;
+  history.replaceState({reservation: key}, '', location.pathname);
+  const messages = {
+    expired: 'Venció la reserva. Vuelve al carrito para consultar tu pedido.',
+    declined: 'Este pedido se canceló. Consulta el estado en el carrito antes de volver a pagar.',
+    processing: 'Estamos verificando el pago. No vuelvas a pagar. Consulta tu pedido en el carrito.',
+    review: 'Pago recibido. Mayu verificará el pago y te enviará la confirmación por correo.',
+    paid: 'Mayu ya confirmó tu pago. Revisa tu correo electrónico.',
+    missing: 'No encontramos la reserva. Abre el pago desde tu carrito.',
+    error: 'No pudimos consultar el estado del pedido. Si ya pagaste, no repitas el pago.'
+  };
+  let stopped = false, timer;
+  function stop(state) {
+    stopped = true;
+    clearTimeout(timer);
+    el('choices').hidden = el('fallback').hidden = true;
+    el('message').textContent = messages[state] || messages.error;
+    el('retry').hidden = !['processing', 'error'].includes(state);
+  }
+  el('retry').onclick = () => location.reload();
+  el('back').onclick = event => {
+    if (window.opener && !window.opener.closed) {
+      event.preventDefault();
+      window.close();
+      if (!window.closed) location.replace(el('back').href);
+    }
+  };
+
+  async function reservation() {
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 10000);
+    try {
+      const response = await fetch(location.pathname, {
+        method: 'POST', body: new URLSearchParams({key}), credentials: 'omit',
+        cache: 'no-store', redirect: 'error', signal: abort.signal
+      });
+      if ([404, 422].includes(response.status)) return {state: 'missing'};
+      if (!response.ok) throw new Error();
+      return await response.json();
+    } finally { clearTimeout(timeout); }
+  }
+
+  function loadButtons(clientID) {
+    const src = new URL('https://www.paypal.com/sdk/js');
+    src.search = new URLSearchParams({
+      'client-id': clientID, components: 'buttons,funding-eligibility', currency: 'USD',
+      'enable-funding': 'card', intent: 'capture', commit: 'true', locale: 'es_EC'
+    });
+    return new Promise((resolve, reject) => {
+      const sdk = document.createElement('script');
+      const timeout = setTimeout(reject, 15000);
+      sdk.nonce = nonce;
+      sdk.setAttribute('data-csp-nonce', nonce);
+      sdk.onload = () => { clearTimeout(timeout); resolve(window.paypal); };
+      sdk.onerror = () => { clearTimeout(timeout); reject(); };
+      sdk.src = src;
+      document.head.appendChild(sdk);
+    });
+  }
+
+  async function start() {
+    if (!key) return stop('missing');
+    const order = await reservation();
+    if (order.state !== 'pending') return stop(order.state);
+    const amount = '$' + Number(order.total).toLocaleString('en-US', {
+      minimumFractionDigits: 2, maximumFractionDigits: 2
+    }) + ' USD';
+    el('amount').textContent = el('total').textContent = amount;
+    el('reference').textContent = 'Pedido ' + order.reference;
+    el('summary').hidden = false;
+    timer = setTimeout(async () => {
+      stop('processing');
+      try {
+        const current = await reservation();
+        if (current.state !== 'pending') stop(current.state);
+      } catch (_) { stop('error'); }
+    }, order.seconds * 1000);
+    el('message').textContent = 'Cargando formas de pago…';
+    const callbacks = {
+      async createOrder() {
+        // Recheck the same reservation on click. Never create a second order.
+        const fresh = await reservation();
+        if (fresh.state !== 'pending') stop(fresh.state);
+        if (stopped || fresh.orderID !== order.orderID || fresh.total !== order.total) {
+          if (!stopped) stop('error');
+          throw new Error('Pedido no disponible');
+        }
+        return fresh.orderID;
+      },
+      onApprove(data) {
+        // Only the server may confirm capture. A browser callback isn't a receipt.
+        if (data.orderID !== order.orderID) return stop('error');
+        stop('processing');
+        location.replace('volver');
+      },
+      onCancel() { if (!stopped) location.replace('cancelado'); },
+      onError() { if (!stopped) stop('error'); }
+    };
+    let wallet = false, card = false;
+    try {
+      const sdk = await loadButtons(order.clientID);
+      if (stopped) return;
+      el('choices').hidden = false;
+      const render = async (id, fundingSource, style) => {
+        try {
+          if (!fundingSource || stopped) return false;
+          const button = sdk.Buttons({fundingSource, style: {
+            layout: 'vertical', shape: 'rect', height: 50, ...style
+          }, ...callbacks});
+          if (!button.isEligible()) return false;
+          await button.render('#' + id);
+          return true;
+        } catch (_) { el(id).hidden = true; return false; }
+      };
+      [wallet, card] = await Promise.all([
+        render('wallet', sdk.FUNDING.PAYPAL, {color: 'gold', label: 'paypal'}),
+        render('card', sdk.FUNDING.CARD, {})
+      ]);
+    } catch (_) { /* Use the original verified hosted page if the SDK is blocked. */ }
+    if (stopped) return;
+    el('walletTitle').hidden = !wallet;
+    el('cardTitle').hidden = !card;
+    if (!wallet) el('cardTitle').textContent = 'Pagar con tarjeta';
+    el('message').textContent = card ? '' :
+      'PayPal no mostró el pago directo con tarjeta. Puedes volver al carrito y elegir WhatsApp.';
+    if (!wallet && !card) {
+      const url = new URL(order.approvalUrl);
+      if (url.origin !== 'https://www.paypal.com') return stop('error');
+      el('fallback').href = url.href;
+      el('fallback').hidden = false;
+    }
+  }
+  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+  start().catch(() => stop('error'));
+})();
+</script>
+</body>
+</html>

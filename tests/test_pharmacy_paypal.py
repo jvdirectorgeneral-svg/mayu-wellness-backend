@@ -1,5 +1,7 @@
 """Offline only. All provider calls and notifications replaced before checkout."""
 from datetime import datetime, timedelta
+import os
+import re
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -58,6 +60,73 @@ class PharmacyPayPal(unittest.TestCase):
         pp.reconcile(self.db, self.ref)
         self.db.commit()
         return pp.status(self.ref, self.payload.checkout_id, self.db)["outcome"]
+
+    def options(self):
+        return pp.payment_options(self.payload.checkout_id, self.db)
+
+    def test_both_buttons_use_one_verified_reservation(self):
+        with patch.dict(os.environ, {"PHARMACY_PAYPAL_CLIENT_ID": "demo-public",
+                                     "PHARMACY_PAYPAL_CLIENT_SECRET": "test-server-only"}):
+            answer = self.start()
+            self.assertEqual(answer["payment_url"], f"{pp.BACK}/pagar#{self.payload.checkout_id}")
+            self.assertEqual(answer["status_url"], f"{pp.BACK}/reservas/{self.ref}#{self.payload.checkout_id}")
+            calls = self.call.call_count
+            with self.assertRaises(HTTPException) as missing:
+                pp.payment_options(uuid4(), self.db)
+            self.assertEqual(missing.exception.status_code, 404)
+            for _ in range(3):
+                view = self.options()
+                self.assertEqual(view["state"], "pending")
+                self.assertEqual(view["orderID"], "FAKEORDER123")
+                self.assertEqual(view["clientID"], "demo-public")
+                self.assertEqual(view["reference"], answer["clientTransactionId"])
+                self.assertEqual(view["total"], "10.00")
+                self.assertTrue(0 < view["seconds"] <= 900)
+                self.assertNotIn("test-server-only", str(view))
+                self.assertNotIn(self.payload.customer_email, str(view))
+                self.assertNotIn(str(self.payload.checkout_id), str(view))
+            self.assertEqual(self.call.call_count, calls)
+            self.assertEqual(self.stock(), 13)
+            self.assertEqual(self.team_wa.call_count, 1)
+            self.assertFalse(self.captures)
+            self.stage = "APPROVED"
+            self.assertEqual(self.check(), "review")
+            self.assertEqual(self.options(), {"state": "review"})
+            self.act(self.ref, "admin_approved", payment_status="paid")
+            self.assertEqual(self.options(), {"state": "paid"})
+            self.assertEqual(len(self.captures), 1)
+
+    def test_options_never_reopen_an_expired_cancelled_or_uncertain_payment(self):
+        self.start()
+        with patch.object(pp, "configured", return_value=False), self.assertRaises(HTTPException):
+            self.options()
+        checkout = self.db.get(pp.Checkout, self.ref)
+        checkout.expires_at = datetime.utcnow() - timedelta(seconds=1)
+        for status in ("capturing", "provider_pending"):
+            self.order.payment_status = status
+            self.assertEqual(self.options(), {"state": "processing"})
+        self.order.payment_status = "pending"
+        self.db.commit()
+        self.assertEqual(self.options(), {"state": "expired"})
+        self.assertEqual(self.stock(), 13)
+        self.assertEqual(self.check(), "declined")
+        self.assertEqual(self.options(), {"state": "declined"})
+        self.assertEqual(self.stock(), 15)
+
+    def test_checkout_page_is_private_and_has_a_fresh_nonce(self):
+        page = pp.payment_page()
+        self.assertEqual(page.headers["cache-control"], "no-store")
+        self.assertEqual(page.headers["referrer-policy"], "no-referrer")
+        policy = page.headers["content-security-policy"]
+        nonce = re.search(r"'nonce-([^']+)'", policy).group(1)
+        self.assertNotIn(nonce, pp.payment_page().headers["content-security-policy"])
+        self.assertNotIn("unsafe-inline", policy)
+        html = page.body.decode()
+        self.assertIn(f'<script nonce="{nonce}">', html)
+        self.assertIn('sdk.FUNDING.CARD', html)
+        self.assertIn('sdk.FUNDING.PAYPAL', html)
+        self.assertNotIn('<input', html)
+        self.assertNotIn('PHARMACY_PAYPAL_CLIENT_SECRET', html)
 
     def test_only_manual_confirmation_and_no_duplicate(self):
         answer = self.start()

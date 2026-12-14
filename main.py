@@ -326,10 +326,13 @@ async def security_headers(request: Request, call_next):
     elif request.url.path.startswith(("/payphone/marketplace/reserva", "/payments/paypal/pharmacy/")):
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
-            "form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'"
-        )
+        # Only the PayPal button page supplies its own per-response nonce policy.
+        if (request.url.path != pharmacy_paypal.PREFIX + "/pagar"
+                or "Content-Security-Policy" not in response.headers):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
+                "form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'"
+            )
     elif is_education_viewer:
         # The protected viewer is server-rendered and intentionally uses inline
         # styles plus HTTPS Cloudinary media. Keep every other capability denied.

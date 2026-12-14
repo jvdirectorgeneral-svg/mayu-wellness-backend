@@ -2,6 +2,8 @@
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from pathlib import Path
+from secrets import token_urlsafe
 from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit
 import json
@@ -172,7 +174,7 @@ def receipt(checkout, order, payload, cart_hash):
     if (not checkout.approval_url or order.payment_status != "pending"
             or checkout.expires_at <= datetime.utcnow() or order.status != "created"):
         raise HTTPException(409, "Revisa el estado del pedido antes de volver a pagar.")
-    return {"clientTransactionId": order.order_code, "payment_url": checkout.approval_url,
+    return {"clientTransactionId": order.order_code, "payment_url": f"{BACK}/pagar#{payload.checkout_id}",
             "status_url": f"{BACK}/reservas/{order.id}#{payload.checkout_id}"}
 
 
@@ -218,6 +220,48 @@ def create(payload: Cart, db: Session = Depends(get_db),
                                      total=order.total, created_at=order.created_at)
     market.send_marketplace_order_received_email(order)
     return answer
+
+
+@router.get("/pagar", include_in_schema=False)
+def payment_page():
+    nonce = token_urlsafe(24)
+    page = Path(__file__).with_name("templates") / "pharmacy_paypal_checkout.html"
+    paypal = "https://*.paypal.com https://*.paypalobjects.com"
+    policy = (
+        f"default-src 'none'; script-src 'nonce-{nonce}' {paypal}; "
+        f"style-src 'nonce-{nonce}' {paypal}; connect-src 'self' {paypal}; "
+        f"frame-src {paypal}; img-src data: {paypal}; font-src {paypal}; "
+        f"form-action {paypal}; frame-ancestors 'none'; base-uri 'none'"
+    )
+    return HTMLResponse(page.read_text(encoding="utf-8").replace("__NONCE__", nonce),
+                        headers={"Content-Security-Policy": policy, "Cache-Control": "no-store",
+                                 "Referrer-Policy": "no-referrer"})
+
+
+@router.post("/pagar", include_in_schema=False)
+def payment_options(key: UUID4 = Form(...), db: Session = Depends(get_db)):
+    # A read-only view of the existing reservation. Both SDK buttons reuse the
+    # verified PayPal order. Only reconcile() may capture it or release stock.
+    checkout = db.query(Checkout).filter_by(request_hash=digest(key)).first()
+    order = db.get(MarketplaceOrder, checkout.order_id) if checkout else None
+    if not order or order.payment_method != "paypal" or order.currency != "USD":
+        raise HTTPException(404, "Reserva no encontrada.")
+    state = outcome(order)
+    if state != "pending":
+        return {"state": state}
+    if order.payment_status != "pending" or order.status != "created" or checkout.capture_id:
+        return {"state": "processing"}
+    seconds = int((checkout.expires_at - datetime.utcnow()).total_seconds())
+    if seconds <= 0:
+        return {"state": "expired"}
+    if (not configured() or not checkout.provider_order or not checkout.merchant_id
+            or not checkout.approval_url or not checkout.next_check):
+        raise HTTPException(503, "No se pudo cargar PayPal.")
+    return {"state": "pending", "reference": order.order_code,
+            "total": f"{order.total:.2f}", "seconds": seconds,
+            "orderID": checkout.provider_order,
+            "clientID": os.getenv("PHARMACY_PAYPAL_CLIENT_ID"),
+            "approvalUrl": checkout.approval_url}
 
 
 @router.post("/reservas/{order_id}/estado")
