@@ -109,10 +109,11 @@ class CheckoutWindowTests(unittest.TestCase):
 
         with self.assertRaises(HTTPException):
             api.pharmacy_reservation_status(self.id, "invalid", self.db)
+        self.assertIsNone(status()["advisor_url"])
         self.start_link()
-        self.assertNotIn("QR", message(status()))
+        self.assertIsNone(status()["advisor_url"])
         pending = api.payphone_response(123, self.ref, db=self.db).body.decode()
-        self.assertIn("Consultar por WhatsApp", pending)
+        self.assertNotIn("wa.me", pending)
         self.assertNotIn("QR", pending)
         self.reconcile(1, self.sale())
         self.assertTrue(status()["retryable_decline"])
@@ -205,10 +206,10 @@ class CheckoutWindowTests(unittest.TestCase):
         self.assertEqual(self.p.status,window.WAITING)
         self.provider.assert_not_called()
 
-    def test_return_guidance_before_and_inside_payphone_request(self):
+    def test_return_guidance_stays_in_mayu_and_payphone_gets_original_request(self):
         html = api.pharmacy_reservation_page(self.id).body.decode()
         self.assertLess(html.index("vuelve a la pestaña de Mayu"), html.index("<button"))
-        self.assertIn("elige WhatsApp", html)
+        self.assertNotIn("WhatsApp", html)
         self.provider.assert_not_called()
         self.provider.side_effect = create_payphone_link
         with patch.object(api.requests, "post") as post:
@@ -219,22 +220,66 @@ class CheckoutWindowTests(unittest.TestCase):
             post.assert_called_once()
             self.assertTrue(post.call_args.args[0].endswith("/Links"))
             body = post.call_args.kwargs["json"]
-        expected = "Farmacia Mayu - 2 productos. Al terminar o si falla el pago, vuelve a la pestaña de Mayu."
-        self.assertEqual(body["reference"], expected)
-        self.assertEqual(body["additionalData"], expected)
-        self.assertEqual(body["clientTransactionId"], self.ref)
-        self.assertEqual(body["amount"], 1700)
-        self.assertEqual(body["expireIn"], 1)
-        self.assertTrue(body["oneTime"])
-        self.assertNotIn(self.key, json.dumps(body))
+        self.assertEqual(body, {
+            "amount": 1700, "amountWithoutTax": 1700, "amountWithTax": 0,
+            "tax": 0, "service": 0, "tip": 0, "currency": "USD",
+            "reference": "Mayu Marketplace Farmacia - 2 productos",
+            "clientTransactionId": self.ref, "storeId": "fake",
+            "additionalData": "Mayu Marketplace Farmacia - 2 productos",
+            "oneTime": True, "expireIn": 1, "isAmountEditable": False,
+        })
         self.assertEqual(self.balances(), (4, 80))
 
-    def test_payphone_return_reference_is_never_truncated(self):
-        self.assertIn("1 producto.", api.pharmacy_link_description(1))
-        for size in (1, 2, 302, 10**16):
-            reference = api.pharmacy_link_description(size)
-            self.assertLessEqual(len(reference), 100)
-            self.assertTrue(reference.endswith("vuelve a la pestaña de Mayu."))
+    def test_waiting_reservation_with_long_description_uses_original_reference_on_retry(self):
+        payload = json.loads(self.p.raw_payload)
+        payload["checkout_window"]["description"] = (
+            "Farmacia Mayu - 2 productos. Al terminar o si falla el pago, vuelve a la pestaña de Mayu."
+        )
+        self.p.raw_payload = json.dumps(payload)
+        self.db.commit()
+        self.provider.side_effect = create_payphone_link
+        with patch.object(api.requests, "post") as post:
+            post.return_value.status_code = 400
+            post.return_value.text = "private provider response"
+            with self.assertLogs(api.__name__, level="WARNING") as logs:
+                failed = api.start_pharmacy_reservation(self.id, self.key, self.db)
+            self.assertIn("HTTP 400", str(logs.output))
+            self.assertNotIn("private provider response", str(logs.output))
+            self.assertNotIn(self.key, str(logs.output))
+            self.assertEqual(failed.status_code, 503)
+            self.assertIn("Continuar por WhatsApp con una asesora", failed.body.decode())
+            self.assertEqual(self.p.status, window.WAITING)
+            post.assert_called_once()
+            request = post.call_args.kwargs["json"]
+            self.assertEqual(request["reference"], "Mayu Marketplace Farmacia - 2 productos")
+            self.assertEqual(request["additionalData"], request["reference"])
+            self.assertEqual(request["clientTransactionId"], self.ref)
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = "https://example.invalid/original"
+            for _ in range(2):
+                result = api.start_pharmacy_reservation(self.id, self.key, self.db)
+                self.assertEqual(result.status_code, 303)
+                self.assertEqual(result.headers["location"], "https://example.invalid/original")
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(post.call_args.kwargs["json"], request)
+        self.assertEqual(self.balances(), (4, 80))
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(), 0)
+
+    def test_no_link_or_timeout_shows_help_without_creating_another_request(self):
+        self.provider.side_effect = create_payphone_link
+        with patch.object(api.requests, "post") as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {}
+            for error in (None, api.requests.Timeout()):
+                post.reset_mock()
+                post.side_effect = error
+                with self.assertLogs(api.__name__, level="WARNING"):
+                    result = api.start_pharmacy_reservation(self.id, self.key, self.db)
+                post.assert_called_once()
+                self.assertEqual(result.status_code, 503)
+                self.assertIn("https://wa.me/593960245139?text=", result.body.decode())
+                self.assertEqual(self.p.status, window.WAITING)
+                self.assertEqual(self.balances(), (4, 80))
 
     def test_attempt_before_deadline_survives_worker_and_is_idempotent(self):
         with patch.object(window,"utcnow",return_value=self.at+timedelta(seconds=899)):
