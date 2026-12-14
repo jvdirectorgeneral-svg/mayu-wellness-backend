@@ -16,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 import models
 from database import Base
 from routers import payphone as api
+from routers.payphone import create_payphone_link
 import pharmacy_payment_window as window
 
 
@@ -203,6 +204,37 @@ class CheckoutWindowTests(unittest.TestCase):
         self.assertTrue(api.pharmacy_reservation_status(self.id,self.key,self.db)["can_start"])
         self.assertEqual(self.p.status,window.WAITING)
         self.provider.assert_not_called()
+
+    def test_return_guidance_before_and_inside_payphone_request(self):
+        html = api.pharmacy_reservation_page(self.id).body.decode()
+        self.assertLess(html.index("vuelve a la pestaña de Mayu"), html.index("<button"))
+        self.assertIn("elige WhatsApp", html)
+        self.provider.assert_not_called()
+        self.provider.side_effect = create_payphone_link
+        with patch.object(api.requests, "post") as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = "https://example.invalid/pay"
+            result = api.start_pharmacy_reservation(self.id, self.key, self.db)
+            self.assertEqual(result.headers["location"], "https://example.invalid/pay")
+            post.assert_called_once()
+            self.assertTrue(post.call_args.args[0].endswith("/Links"))
+            body = post.call_args.kwargs["json"]
+        expected = "Farmacia Mayu - 2 productos. Al terminar o si falla el pago, vuelve a la pestaña de Mayu."
+        self.assertEqual(body["reference"], expected)
+        self.assertEqual(body["additionalData"], expected)
+        self.assertEqual(body["clientTransactionId"], self.ref)
+        self.assertEqual(body["amount"], 1700)
+        self.assertEqual(body["expireIn"], 1)
+        self.assertTrue(body["oneTime"])
+        self.assertNotIn(self.key, json.dumps(body))
+        self.assertEqual(self.balances(), (4, 80))
+
+    def test_payphone_return_reference_is_never_truncated(self):
+        self.assertIn("1 producto.", api.pharmacy_link_description(1))
+        for size in (1, 2, 302, 10**16):
+            reference = api.pharmacy_link_description(size)
+            self.assertLessEqual(len(reference), 100)
+            self.assertTrue(reference.endswith("vuelve a la pestaña de Mayu."))
 
     def test_attempt_before_deadline_survives_worker_and_is_idempotent(self):
         with patch.object(window,"utcnow",return_value=self.at+timedelta(seconds=899)):

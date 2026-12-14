@@ -2,7 +2,19 @@
 <title>Pago de tu pedido · Marketplace Mayu</title>
 <style>*{box-sizing:border-box}body{margin:0;background:#f5f6f3;color:#183730;font:1rem/1.55 system-ui,sans-serif}main{max-width:32rem;margin:8vh auto;padding:2rem;background:white;border-radius:1.2rem;border:1px solid #d8e4df}small{color:#015850;font-weight:700}h1{line-height:1.1;font-size:1.8rem}button{width:100%;background:#015850;color:white;border:0;border-radius:.7rem;padding:1rem;font:inherit;font-weight:700;cursor:pointer}a{display:inline-block;color:#015850;margin-top:1rem}p{overflow-wrap:anywhere}</style>
 <main><small>Marketplace Mayu</small><h1 id="title">Pago de tu pedido</h1><p id="ref"></p><p id="message" role="status">Consultando la reserva…</p>
-<form id="start" method="post" hidden><input name="key" type="hidden"><button>Pagar con tarjeta de crédito o débito</button></form>
+<style>
+  .return-note{margin:1.25rem 0;padding:1rem;background:#eaf6f1;color:#143f37;border-left:4px solid #087749;border-radius:.7rem}
+  .return-note strong{display:block;margin-bottom:.35rem;color:#015850;line-height:1.35}
+  @media(max-width:480px){main{margin:1rem .65rem;padding:1.1rem}h1{font-size:1.55rem}}
+</style>
+<form id="start" method="post" hidden>
+  <input name="key" type="hidden">
+  <div class="return-note" id="return-note">
+    <strong>Al terminar, vuelve a la pestaña de Mayu</strong>
+    Allí podrás consultar el estado de tu pago. Si PayPhone muestra un error, vuelve a Mayu y elige WhatsApp para hablar con una asesora de Farmacia.
+  </div>
+  <button aria-describedby="return-note">Pagar con tarjeta de crédito o débito</button>
+</form>
 <a id="advisor" rel="noreferrer" hidden style="display:none;background:#087749;color:white;font-weight:700;padding:.8rem;border-radius:.7rem"></a>
 <a href="https://mayuecuador.com/marketplacemayu/">Seguir comprando</a><noscript><p>Activa JavaScript para consultar tu reserva.</p></noscript></main>
 <script src="/payphone/marketplace/reserva.js" defer></script></html>

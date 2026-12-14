@@ -286,6 +286,15 @@ def extract_payphone_link(data):
     return None
 
 
+def pharmacy_link_description(product_count: int) -> str:
+    # API Link has no return button. Keep the instruction intact within the
+    # 100-character reference displayed by PayPhone, even for large carts.
+    instruction = "Al terminar o si falla el pago, vuelve a la pestaña de Mayu."
+    label = "producto" if product_count == 1 else "productos"
+    description = f"Farmacia Mayu - {product_count} {label}. {instruction}"
+    return description if len(description) <= 100 else f"Farmacia Mayu. {instruction}"
+
+
 def create_payphone_link(
     amount: float,
     description: str,
@@ -788,7 +797,7 @@ def build_marketplace_payphone_payment(
     description = (
         f"Mayu Educación - {len(items_data)} contenidos"
         if clean_item_type == "education"
-        else f"Mayu Marketplace Farmacia - {len(items_data)} productos"
+        else pharmacy_link_description(len(items_data))
     )
 
     reserved = clean_item_type == "pharmacy"
@@ -1806,9 +1815,9 @@ def pharmacy_reservation_status(payment_id: int, key: str = Form(..., max_length
     if late_approval:
         title, msg = "Pago en revisión", "Mayu está revisando un posible cobro. No vuelvas a pagar."
     elif waiting:
-        title, msg = "Inicia tu pago", "Tienes 15 minutos desde que se creó la reserva para iniciar el pago. Si no lo inicias, los productos volverán al inventario. Si PayPhone muestra un error, vuelve a la pestaña de Mayu para continuar por WhatsApp."
+        title, msg = "Inicia tu pago", "Tienes 15 minutos desde que se creó la reserva para iniciar el pago. Si no lo inicias, los productos volverán al inventario."
     elif started:
-        title, msg = "Pago iniciado", "Puedes continuar con el pago con tarjeta. Si ya pagaste, vuelve al Marketplace."
+        title, msg = "Pago iniciado", "Si ya pagaste, vuelve a la pestaña de Mayu para consultar tu pedido. No vuelvas a pagar."
     elif p.status == window.EXPIRED:
         outcome = "declined"
         title, msg = "Orden rechazada", window.EXPIRED_TEXT
