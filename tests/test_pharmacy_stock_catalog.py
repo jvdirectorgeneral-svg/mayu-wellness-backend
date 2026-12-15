@@ -3,13 +3,15 @@ import unittest
 from types import SimpleNamespace
 os.environ.setdefault('DATABASE_URL','sqlite://')
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 from database import Base
 from marketplace import (check_inventory, delete_product, get_admin_products, get_public_products, inventory_stock, product_to_dict, BulkStockInput,
                          set_bulk_stock_balances)
 from pharmacy_stock_catalog import migrate_packaged_products, reconcile, family, Pool, Product, Variant
 from pharmacy_stock_release import restore_pharmacy_reservation
+from marketplace import get_admin_categories, get_public_categories
+from reclassify_pharmacy_catalog import migrate_fitocannabinoides, move_fitocannabinoides
 import models
 
 class CatalogTests(unittest.TestCase):
@@ -33,6 +35,80 @@ class CatalogTests(unittest.TestCase):
     def count(self,p,n,old=None):
         set_bulk_stock_balances(BulkStockInput(changes=[dict(id=p.stock_presentation.pool_id,
              kind='pool',expected=old,balance=n)]),self.db,self.admin)
+
+    def fito_categories(self):
+        self.db.execute(text("CREATE TABLE app_cleanup_log (cleanup_key TEXT PRIMARY KEY)"))
+        self.db.add_all([models.MarketplaceCategory(id=5, name="Fitocannabinoides"),
+                         models.MarketplaceCategory(id=14, name="Cápsulas con fitocannabinoides")])
+        self.db.commit()
+
+    def test_fito_families_keep_counts_reservations_and_future_sizes(self):
+        self.fito_categories()
+        names = ["Magnesio", "Neuro Assistant", "Turmeric", "Urodemanosa", "Inmunoannua", "PEA"]
+        products = [self.p(f"{n} + Fitocannabinoides CBD + CBG - cápsulas", f"{size} cáp", 14)
+                    for n in names for size in (30, 60, 90)]
+        plain = self.p("Turmeric - cápsulas", "30 cáp", 3)
+        oil = self.p("Cáñamo CBD + Oil", "30 ml", 5)
+        reconcile(self.db)
+        for i, p in enumerate(products[::3]):
+            p.stock_presentation.pool.balance = 210 + i
+        self.db.commit()
+        debits = check_inventory(self.db, [(products[0], 1)], consume=True)
+        self.db.commit()
+        def snapshot(p):
+            v = p.stock_presentation
+            return (p.id, p.name, p.presentation, p.price, p.stock, p.active, p.image_url,
+                    v.pool_id, v.amount, v.pool.balance, v.pool.count_revision, inventory_stock(p))
+        before = [snapshot(p) for p in products]
+        self.assertEqual(len(move_fitocannabinoides(self.db)), 18)
+        self.assertEqual({p.category_id for p in products}, {14})
+        migrate_fitocannabinoides(self.db)
+        reconcile(self.db)
+        self.db.commit()
+        self.assertEqual([snapshot(p) for p in products], before)
+        self.assertEqual((plain.category_id, oil.category_id), (3, 5))
+        self.assertEqual({p.category_id for p in products}, {5})
+        self.assertEqual(len({p.stock_presentation.pool_id for p in products}), 6)
+        self.assertTrue(all(family(p)[0] == p.stock_presentation.pool.catalog_key for p in products))
+        self.assertEqual(get_public_products(category_id=14, db=self.db)["items"], [])
+        self.assertEqual(len(get_public_products(category_id=5, db=self.db)["items"]), 19)
+        self.assertNotIn(14, {c["id"] for c in get_public_categories(self.db)["items"]})
+        self.assertIn(14, {c["id"] for c in get_admin_categories(self.db, self.admin)["items"]})
+        restore_pharmacy_reservation(self.db, {"inventory_reserved": True, "inventory_debits": debits})
+        self.db.commit()
+        self.assertEqual(products[0].stock_presentation.pool.balance, 210)
+        new_size = self.p("Magnesio + Fitocannabinoides CBD + CBG - cápsulas", "120 cáp", 5)
+        reconcile(self.db)
+        self.assertEqual(new_size.stock_presentation.pool_id, products[0].stock_presentation.pool_id)
+
+    def test_fito_matching_archives_and_later_edits(self):
+        self.fito_categories()
+        other = self.p("Extracto + fitosteroles", "10 g", 14)
+        short = self.p("Fórmula +FITOS", "30 cáp", 3)
+        retired = self.p("Retirado + Fitocannabinoides", "30 cáp", 14)
+        retired.archived_at = retired.created_at
+        self.db.commit()
+        migrate_fitocannabinoides(self.db)
+        self.db.commit()
+        self.assertEqual((other.category_id, short.category_id, retired.category_id), (14, 5, 14))
+        self.assertIn(14, {c["id"] for c in get_public_categories(self.db)["items"]})
+        short.category_id = 3
+        self.db.commit()
+        migrate_fitocannabinoides(self.db)
+        self.db.commit()
+        self.assertEqual(short.category_id, 3)
+
+    def test_fito_move_must_not_merge_separate_balances(self):
+        self.fito_categories()
+        a = self.p("PEA + Fitocannabinoides", "30 cáp", 14)
+        b = self.p("PEA + Fitocannabinoides", "60 cáp", 5)
+        reconcile(self.db)
+        self.db.commit()
+        with self.assertRaises(ValueError):
+            migrate_fitocannabinoides(self.db)
+        self.db.rollback()
+        self.assertEqual((a.category_id, b.category_id), (14, 5))
+        self.assertNotEqual(a.stock_presentation.pool_id, b.stock_presentation.pool_id)
 
     def test_remove_one_presentation_with_pending_reservation(self):
         first = self.p("Polvo de prueba", "10 g", 2)

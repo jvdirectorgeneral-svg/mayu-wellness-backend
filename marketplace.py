@@ -998,10 +998,14 @@ def upload_marketplace_image(
 
 @router.get("/categories")
 def get_public_categories(db: Session = Depends(get_db)):
+    category, product = models.MarketplaceCategory, models.MarketplaceProduct
     categories = (
-        db.query(models.MarketplaceCategory)
-        .filter(models.MarketplaceCategory.active == True)
-        .order_by(models.MarketplaceCategory.name.asc())
+        db.query(category)
+        .filter(category.active.is_(True))
+        # Keep the original folder in Farmacia, but avoid an empty shop filter.
+        .filter((category.name != "Cápsulas con fitocannabinoides") |
+                category.products.any(product.active.is_(True) & product.archived_at.is_(None)))
+        .order_by(category.name.asc())
         .all()
     )
 
