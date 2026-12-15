@@ -1,0 +1,87 @@
+{
+  "Fitocannabinoides SueñoNatural - extracto oleoso": {
+    "variants": {"57": "10 ml", "58": "15 ml", "59": "30 ml"},
+    "previous_sha256": "24b74b8bfc0737c2299f95aec4d66263e1e2ae8ddd8cb538b2db8a4426e60a13",
+    "description": "Fórmula de uso nocturno elaborada con lavanda, albahaca sagrada y tres fitocannabinoides del cáñamo. Este extracto oleoso combina cannabidiol (CBD), cannabigerol (CBG) y cannabinol (CBN) con el linalool que aportan las plantas aromáticas."
+  },
+  "Fitocannabinoides CBN Cannabinol 10% - extracto oleoso": {
+    "variants": {"71": "10 ml", "72": "20 ml", "73": "30 ml"},
+    "previous_sha256": "9700b268194c463b0ad52ab27c27b209d1a5033e881a53ab8b1c8b74861239d1",
+    "description": "Fórmula en base oleosa elaborada con cannabinol (CBN), uno de los fitocannabinoides presentes en el cáñamo. El extracto contiene CBN al 10 % y mantiene esa concentración en sus presentaciones de 10, 20 y 30 ml."
+  },
+  "Fitocannabinoides resina amplio espectro": {
+    "variants": {"75": "10 ml", "76": "20 ml", "77": "30 ml"},
+    "previous_sha256": "9a4c134081d64c1b600c7205183c54c7ef5f69a78863459917e9fca828312f21",
+    "description": "Resina de amplio espectro elaborada a partir de fitocannabinoides presentes en el cáñamo. Su fórmula combina cannabidiol (CBD) al 10 % con CBN, CBC, CBG, CBGA y CBDA. THC 0,005 % (menor al 1 %)."
+  },
+  "Magnesio + Fitocannabinoides CBD+ CBG - cápsulas": {
+    "variants": {"261": "30 cáp", "262": "60 cáp", "263": "90 cáp"},
+    "previous_sha256": "be7e27a4d13f5323b93f5150f1340806412f799e1ae4eeab098b1660ec54de4b",
+    "description": "Fórmula en cápsulas que combina bisglicinato de magnesio con fitocannabinoides del cáñamo. El bisglicinato es una forma de magnesio en la que el mineral está unido al aminoácido glicina."
+  },
+  "Neuro Assistant + Fitocannabinoides CBD + CBG - cápsulas": {
+    "variants": {"264": "30 cáp", "265": "60 cáp", "266": "90 cáp"},
+    "previous_sha256": "8edc9f73f44eda90ba7403019bd0523ab94347f2eddd72ec8e38329a1baafe1c",
+    "description": "Neuro Assistant combina fitocannabinoides del cáñamo con Mucuna pruriens y melena de león. La fórmula en cápsulas también incorpora niacinamida, una forma de vitamina B3."
+  },
+  "Turmeric + Fitocannabinoides CBD + CBG - cápsulas": {
+    "variants": {"267": "30 cáp", "268": "60 cáp", "269": "90 cáp"},
+    "previous_sha256": "49f45e86bf9d498f7c6296736fb05080f1f9ec8970f93d4538b1b82138dc89de",
+    "description": "Fórmula en cápsulas inspirada en la combinación tradicional de cúrcuma y pimienta negra. Turmeric incorpora también uña de gato y fitocannabinoides presentes de forma natural en el cáñamo."
+  },
+  "Urodemanosa + Fitocannabinoides CBD + CBG - cápsulas": {
+    "variants": {"270": "30 cáp", "271": "60 cáp", "272": "90 cáp"},
+    "previous_sha256": "f6bb89d5ebacd30b3083e8bb22f0738822730881eaf7d4390a9c1679bb9d985b",
+    "description": "Fórmula magistral que reúne D-manosa, probióticos y mortiño con fitocannabinoides del cáñamo. Urodemanosa está disponible en presentaciones de 30, 60 y 90 cápsulas."
+  },
+  "Inmunoannua + Fitocannabinoides CBD + CBG- cápsulas": {
+    "variants": {"273": "30 cáp", "274": "60 cáp", "275": "90 cáp"},
+    "previous_sha256": "7f2ef86940cb400e8d418fa5a403b2eba1243a634a6eefc320424b70127c2d44",
+    "description": "Inmunoannua combina extractos vegetales con fitocannabinoides presentes de forma natural en el cáñamo. La fórmula está disponible en presentaciones de 30, 60 y 90 cápsulas."
+  },
+  "PEA + Fitocannabinoides CBD + CBG- cápsulas": {
+    "variants": {"276": "30 cáp", "277": "60 cáp", "278": "90 cáp"},
+    "previous_sha256": "c130ec0fcc3c7c0fe770e3ccfe7cf66c89ba3bd929be5e7cea8c3cb4ab9a01c0",
+    "description": "Fórmula en cápsulas que combina PEA con cannabidiol (CBD) y cannabigerol (CBG). Ambos son fitocannabinoides que se encuentran de forma natural en el cáñamo."
+  },
+  "Cáñamo CBD + Oil": {
+    "variants": {"282": "30 ml"},
+    "previous_sha256": "2e87a0b55cd562ef5204e28ad58f9efc98cffb88bb60b4208b0fc71ebccf9999",
+    "description": "Fórmula especialmente desarrollada a partir de compuestos presentes en el cáñamo. Combina aceite de linaza con terpenoides y fitocannabinoides como el cannabidiol (CBD), el CBDA y el cannabigerol (CBG). THC 0,005 % (menor al 1 %)."
+  },
+  "CBG Cannabigerol aislado 10% - extracto oleoso": {
+    "variants": {"289": "10 ml", "290": "20 ml", "291": "30 ml"},
+    "previous_sha256": "20fb3f1006e25c488d1d4ad334db800250ad01dae108f5d545d3a1543036495a",
+    "description": "Fórmula elaborada con cannabigerol (CBG) al 10 %, uno de los fitocannabinoides presentes de forma natural en el cáñamo. Este extracto oleoso contiene CBG aislado, que se obtiene al separar el cannabigerol de los demás compuestos de la planta."
+  },
+  "CBD Cannabidiol Full Spectrum 4% - extracto oleoso": {
+    "variants": {"292": "10 ml", "293": "20 ml", "294": "30 ml"},
+    "previous_sha256": "dd7cda1864757b29c5107e45728bd5e0d1dfc66ef28d4a7b47ce81634485ca48",
+    "description": "Fórmula de espectro completo con cannabidiol (CBD) al 4 %. Este extracto oleoso reúne el CBD con otros fitocannabinoides y terpenos presentes de forma natural en el cáñamo."
+  },
+  "CBD Cannabidiol Full Spectrum 10% - extracto oleoso": {
+    "variants": {"295": "10 ml", "296": "20 ml", "297": "30 ml"},
+    "previous_sha256": "2941bc52a7ad592d04d12804ef3918cf8d606547a233196fd3e7a25f668742cc",
+    "description": "Fórmula de espectro completo con cannabidiol (CBD) al 10 %. Este extracto oleoso reúne el CBD con otros fitocannabinoides y terpenos presentes de forma natural en el cáñamo."
+  },
+  "CBD Cannabidiol Full Spectrum 20% - extracto oleoso": {
+    "variants": {"298": "10 ml", "299": "20 ml", "300": "30 ml"},
+    "previous_sha256": "cdf627bb25ba0392962a2370ee47dbb61d98c931ddf3693c13c42cc40bcda94a",
+    "description": "Fórmula de espectro completo con cannabidiol (CBD) al 20 %. Este extracto oleoso reúne el CBD con otros fitocannabinoides y terpenos presentes de forma natural en el cáñamo."
+  },
+  "CBD Cannabidiol Aislado 4% · 0% THC - extracto oleoso": {
+    "variants": {"301": "10 ml", "302": "20 ml", "303": "30 ml"},
+    "previous_sha256": "cfcacbed3cee4e9fa32f3f6bf1e5366c3a95baa5bfc825bdbbfa3c8923666bc1",
+    "description": "Fórmula en base oleosa con cannabidiol (CBD) aislado al 4 %. El cannabidiol se separa de los demás compuestos del cáñamo antes de incorporarse al aceite. THC 0 %."
+  },
+  "CBD Cannabidiol Aislado 10% · 0% THC - extracto oleoso": {
+    "variants": {"304": "10 ml", "305": "20 ml", "306": "30 ml"},
+    "previous_sha256": "0030231dbeae510bff368373a324d08e6b03fc89c76bc69ebafd2dce73dcc57b",
+    "description": "Fórmula en base oleosa con cannabidiol (CBD) aislado al 10 %. El cannabidiol se separa de los demás compuestos del cáñamo antes de incorporarse al aceite. THC 0 %."
+  },
+  "CBD Cannabidiol Aislado 20% · 0% THC - extracto oleoso": {
+    "variants": {"307": "10 ml", "308": "20 ml", "309": "30 ml"},
+    "previous_sha256": "3a82963cb929d8cd24b2cb3b4c5a099f409b70a4b63e263061e24ce18024f754",
+    "description": "Fórmula en base oleosa con cannabidiol (CBD) aislado al 20 %. El cannabidiol se separa de los demás compuestos del cáñamo antes de incorporarse al aceite. THC 0 %."
+  }
+}
