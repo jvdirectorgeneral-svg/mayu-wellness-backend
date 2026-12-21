@@ -109,9 +109,11 @@ from pharmacy_catalog_copy import update_beta_glucan_copy, update_fitocannabinoi
 from pharmacy_catalog_photos import update_catalog_photos
 from pharmacy_stock_catalog import migrate_packaged_products, reconcile as reconcile_stock_catalog
 from reclassify_pharmacy_catalog import migrate_fitocannabinoides
+from rename_shilajit import migrate_shilajit_name
 with SessionLocal.begin() as db:
     migrate_packaged_products(db)
     migrate_fitocannabinoides(db)
+    migrate_shilajit_name(db)
     reconcile_stock_catalog(db)
     update_catalog_photos(db)
     update_beta_glucan_copy(db)

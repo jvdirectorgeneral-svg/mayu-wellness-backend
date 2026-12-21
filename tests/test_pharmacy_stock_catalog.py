@@ -12,6 +12,7 @@ from pharmacy_stock_catalog import migrate_packaged_products, reconcile, family,
 from pharmacy_stock_release import restore_pharmacy_reservation
 from marketplace import get_admin_categories, get_public_categories
 from reclassify_pharmacy_catalog import migrate_fitocannabinoides, move_fitocannabinoides
+from rename_shilajit import migrate_shilajit_name
 import models
 
 class CatalogTests(unittest.TestCase):
@@ -41,6 +42,36 @@ class CatalogTests(unittest.TestCase):
         self.db.add_all([models.MarketplaceCategory(id=5, name="Fitocannabinoides"),
                          models.MarketplaceCategory(id=14, name="Cápsulas con fitocannabinoides")])
         self.db.commit()
+
+    def test_shilajit_rename_preserves_stock_and_reservation(self):
+        self.fito_categories()
+        products = [self.p("Shilajit - cápsulas", f"{size} cáp", 3)
+                    for size in (30, 60, 90)]
+        reconcile(self.db)
+        self.db.commit()
+        self.count(products[0], 390)
+        debits = check_inventory(self.db, [(products[0], 1)], consume=True)
+        self.db.commit()
+        before = [(p.id, p.price, p.presentation, p.stock_presentation.pool_id,
+                   inventory_stock(p)) for p in products]
+        migrate_shilajit_name(self.db)
+        reconcile(self.db)
+        self.db.commit()
+        self.assertEqual(before, [(p.id, p.price, p.presentation,
+                                   p.stock_presentation.pool_id, inventory_stock(p))
+                                  for p in products])
+        self.assertTrue(all(p.name.startswith("Shilajit purificado - cápsulas") for p in products))
+        self.assertTrue(all(family(p)[0] == p.stock_presentation.pool.catalog_key for p in products))
+        self.assertEqual(products[0].stock_presentation.pool.name, "Shilajit purificado - cápsulas")
+        restore_pharmacy_reservation(self.db, {"inventory_reserved": True, "inventory_debits": debits})
+        self.db.commit()
+        self.assertEqual(products[0].stock_presentation.pool.balance, 390)
+        new_size = self.p("Shilajit purificado - cápsulas", "120 cáp", 3)
+        reconcile(self.db)
+        self.assertEqual(new_size.stock_presentation.pool_id, products[0].stock_presentation.pool_id)
+        migrate_shilajit_name(self.db)
+        self.db.commit()
+        self.assertEqual(products[0].stock_presentation.pool.balance, 390)
 
     def test_fito_families_keep_counts_reservations_and_future_sizes(self):
         self.fito_categories()
