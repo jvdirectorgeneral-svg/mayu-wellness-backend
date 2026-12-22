@@ -10,7 +10,7 @@ import cloudinary
 import cloudinary.uploader
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
+from fastapi import Response, APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
 from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 from datetime import datetime
@@ -44,6 +44,9 @@ from models import (
 )
 from marketing_contacts import contact_to_dict as directory_contact_to_dict, upsert_marketing_contact
 
+import marketing_panel as panel
+
+history_migrated = False
 router = APIRouter(prefix="/marketing", tags=["marketing"])
 
 CRON_SECRET = os.getenv("MARKETING_CRON_SECRET")
@@ -442,6 +445,9 @@ def notify_admin_member_payment_event(
     subject = f"Mayu Wellness Club: {event_label} - {user.name}"
     payment_key = payment.id if payment else "sin_pago"
     campaign_title = f"Admin aviso {trigger} user:{user.id} payment:{payment_key}"
+    if panel.previous_automation(db, campaign_title):
+        return {"sent": False, "reason": "Notificación anterior al inicio del historial"}
+
     existing_campaign = (
         db.query(MarketingCampaign)
         .filter(MarketingCampaign.title == campaign_title)
@@ -524,6 +530,9 @@ def notify_admin_ambassador_payout_window(db: Session, force: bool = False):
         }
 
     campaign_title = f"Resumen admin pagos embajadores {today.isoformat()}"
+    if not force and panel.previous_automation(db, campaign_title):
+        return {"sent": False, "reason": "Resumen anterior al inicio del historial", "date": today.isoformat()}
+
     existing_campaign = (
         db.query(MarketingCampaign)
         .filter(MarketingCampaign.title == campaign_title)
@@ -1014,7 +1023,8 @@ def get_audience_users(db: Session, target_group: str, audience_tag: Optional[st
         elif target_group == "external_contacts":
             query = query.filter(MarketingContact.sources.ilike("%external%"))
         if audience_tag:
-            query = query.filter(MarketingContact.tags.ilike(f"%{audience_tag.strip()}%"))
+            query = query.filter(("," + MarketingContact.tags + ",").contains(
+                "," + audience_tag.strip() + ",", autoescape=True))
         contacts = [
             {
                 "id": f"contact:{item.id}", "user_id": item.user_id,
@@ -1361,7 +1371,7 @@ def send_campaign_now(db: Session, campaign: MarketingCampaign):
     }
 
 
-def process_scheduled_campaigns(db: Session):
+def process_scheduled_campaigns(db: Session, area=None):
     now = datetime.utcnow()
 
     campaigns = (
@@ -1371,13 +1381,16 @@ def process_scheduled_campaigns(db: Session):
             MarketingCampaign.scheduled_at.isnot(None),
             MarketingCampaign.scheduled_at <= now,
         )
-        .order_by(MarketingCampaign.scheduled_at.asc())
+        .order_by(MarketingCampaign.scheduled_at.asc(), MarketingCampaign.id.asc())
+        .with_for_update(skip_locked=True)
         .all()
     )
 
     results = []
 
     for campaign in campaigns:
+        if area and panel.area_for(campaign.target_group, campaign.audience_tag) != area:
+            continue
         result = send_campaign_now(db, campaign)
         results.append(result)
 
@@ -1581,6 +1594,9 @@ def send_welcome_ambassador_notifications(db: Session, user: User, trigger: str 
 
     ambassador_code = get_ambassador_code_for_user(db, user)
     campaign_title = f"Bienvenida Embajador Mayu user:{user.id} code:{ambassador_code}"
+    if panel.previous_automation(db, campaign_title):
+        return {"sent": False, "reason": "Notificación anterior al inicio del historial"}
+
     campaign = (
         db.query(MarketingCampaign)
         .filter(MarketingCampaign.title == campaign_title)
@@ -1782,6 +1798,9 @@ def send_welcome_member_notifications(db: Session, user: User, trigger: str = "m
         )
     level_info = member_level_info(user.membership_level)
     campaign_title = f"Bienvenida Mayu user:{user.id} level:{user.membership_level}"
+    if panel.previous_automation(db, campaign_title):
+        return {"sent": False, "reason": "Notificación anterior al inicio del historial"}
+
     campaign = (
         db.query(MarketingCampaign)
         .filter(MarketingCampaign.title == campaign_title)
@@ -2041,6 +2060,10 @@ def process_birthday_notifications(db: Session):
     for user in users:
         if user.birth_date.month == today.month and user.birth_date.day == today.day:
             birthday_users.append(user)
+
+    if not birthday_users:
+        return {"birthday_users": 0, "email_success": 0, "push_success": 0,
+                "errors": 0, "skipped_existing": 0, "campaign_id": None}
 
     campaign_title = f"Cumpleaños automático {today.isoformat()}"
 
@@ -2580,12 +2603,21 @@ def clear_my_push_tokens(
 @router.get("/test")
 def marketing_test():
     return {
+        "dashboard_version": "2.0" if history_migrated else "2.0-pending",
         "message": "marketing router ok",
         "available_channels": list(VALID_CHANNELS),
         "available_audiences": list(VALID_TARGET_GROUPS),
         "available_status": list(VALID_CAMPAIGN_STATUS),
         "note": "Módulo marketing con campañas, mailing, push, flyer, prueba directa y limpieza de tokens.",
     }
+
+
+@router.get("/overview")
+def overview(response: Response, db: Session = Depends(get_db),
+             current_user: User = Depends(get_current_user)):
+    require_marketing_user(current_user)
+    response.headers["Cache-Control"] = "no-store"
+    return panel.overview(db)
 
 
 @router.get("/dashboard")
@@ -2595,19 +2627,17 @@ def marketing_dashboard(
 ):
     require_marketing_user(current_user)
 
-    total_campaigns = db.query(MarketingCampaign).count()
-    total_scheduled = db.query(MarketingCampaign).filter(
-        MarketingCampaign.status == "scheduled"
-    ).count()
-
-    total_push = db.query(MarketingCampaign).filter(MarketingCampaign.channel == "push").count()
-    total_email = db.query(MarketingCampaign).filter(MarketingCampaign.channel == "email").count()
-    total_whatsapp = db.query(MarketingCampaign).filter(MarketingCampaign.channel == "whatsapp").count()
-
-    total_sent = db.query(MarketingCampaignRecipient).filter(MarketingCampaignRecipient.sent_at.isnot(None)).count()
-    total_opened = db.query(MarketingCampaignRecipient).filter(MarketingCampaignRecipient.opened_at.isnot(None)).count()
-    total_clicked = db.query(MarketingCampaignRecipient).filter(MarketingCampaignRecipient.clicked_at.isnot(None)).count()
-    total_read = db.query(MarketingCampaignRecipient).filter(MarketingCampaignRecipient.read_at.isnot(None)).count()
+    visible = panel.visible_campaigns(db)
+    total_campaigns = visible.count()
+    total_scheduled = visible.filter_by(status="scheduled").count()
+    total_push = visible.filter_by(channel="push").count()
+    total_email = visible.filter_by(channel="email").count()
+    total_whatsapp = visible.filter_by(channel="whatsapp").count()
+    stats = list(panel.metrics(db).values())
+    total_sent = sum(item["success"] for item in stats)
+    total_opened = sum(item["opens"] for item in stats)
+    total_clicked = sum(item["clicks"] for item in stats)
+    total_read = sum(item["reads"] for item in stats)
 
     total_push_tokens = db.query(PushNotificationToken).filter(
         PushNotificationToken.is_active == True
@@ -2619,6 +2649,8 @@ def marketing_dashboard(
     ).count()
 
     return {
+        "total_errors": sum(item["errors"] for item in stats),
+        "total_ready": sum(item["ready"] for item in stats),
         "total_campaigns": total_campaigns,
         "total_scheduled": total_scheduled,
         "total_push": total_push,
@@ -2666,8 +2698,12 @@ def list_marketing_contacts(search: Optional[str] = None, source: Optional[str] 
         pattern = f"%{search.strip()}%"
         query = query.filter(or_(MarketingContact.name.ilike(pattern),
             MarketingContact.email.ilike(pattern), MarketingContact.phone.ilike(pattern)))
-    if source: query = query.filter(MarketingContact.sources.ilike(f"%{source}%"))
-    if tag: query = query.filter(MarketingContact.tags.ilike(f"%{tag.strip()}%"))
+    if source:
+        query = query.filter(("," + MarketingContact.sources + ",").contains(
+            "," + source.strip() + ",", autoescape=True))
+    if tag:
+        query = query.filter(("," + MarketingContact.tags + ",").contains(
+            "," + tag.strip() + ",", autoescape=True))
     if consent is not None: query = query.filter(MarketingContact.marketing_consent == consent)
     raw_items = query.order_by(MarketingContact.updated_at.desc()).limit(min(max(limit * 2, 1), 1000)).all()
     items = []
@@ -2960,7 +2996,7 @@ def get_campaigns(
 ):
     require_marketing_user(current_user)
 
-    query = db.query(MarketingCampaign)
+    query = panel.visible_campaigns(db)
 
     if channel:
         if channel not in VALID_CHANNELS:
@@ -2997,12 +3033,14 @@ def get_campaign_detail(
         .all()
     )
 
-    total_sent = len([r for r in recipients if r.sent_at is not None])
+    summary = panel.metrics(db, campaign_id).get(campaign_id, {})
+    total_sent = summary.get("success", 0)
     total_opened = len([r for r in recipients if r.opened_at is not None])
     total_clicked = len([r for r in recipients if r.clicked_at is not None])
     total_read = len([r for r in recipients if r.read_at is not None])
 
     return {
+        "stats": summary,
         "campaign": campaign_to_dict(campaign),
         "total_recipients": len(recipients),
         "total_sent": total_sent,
@@ -3126,11 +3164,13 @@ def send_campaign(
 ):
     require_marketing_user(current_user)
 
-    campaign = db.query(MarketingCampaign).filter(MarketingCampaign.id == payload.campaign_id).first()
+    campaign = db.query(MarketingCampaign).filter(MarketingCampaign.id == payload.campaign_id).with_for_update().first()
 
     if not campaign:
         raise HTTPException(status_code=404, detail="Campaña no encontrada")
 
+    if campaign.status == "sent":
+        raise HTTPException(409, "Esta campaña ya fue procesada.")
     result = send_campaign_now(db, campaign)
 
     db.commit()
@@ -3144,12 +3184,15 @@ def send_campaign(
 
 @router.post("/campaigns/run-scheduled")
 def run_scheduled_campaigns(
+    area: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     require_marketing_user(current_user)
 
-    results = process_scheduled_campaigns(db)
+    if area is not None and area not in ("pharmacy", "club", "education", "crm"):
+        raise HTTPException(400, "Área desconocida")
+    results = process_scheduled_campaigns(db, area)
     db.commit()
 
     return {

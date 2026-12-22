@@ -120,6 +120,16 @@ with SessionLocal.begin() as db:
     update_beta_glucan_copy(db)
     update_fitocannabinoides_copy(db)
 
+# The bounded demo cutover cannot prevent the public storefront starting.
+import marketing
+from marketing_panel import retire_demo
+try:
+    with SessionLocal.begin() as db:
+        marketing.history_migrated = retire_demo(db)
+except Exception:
+    marketing.history_migrated = False
+    logging.getLogger(__name__).error("Marketing history migration deferred")
+
 app = FastAPI(
     title="Mayu Wellness API",
     version="1.0.0",
