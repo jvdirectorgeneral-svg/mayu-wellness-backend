@@ -19,6 +19,7 @@ import cloudinary
 import cloudinary.uploader
 
 from database import SessionLocal
+from team_email import session_current
 from dependencies import get_current_user, SECRET_KEY, ALGORITHM
 import models
 
@@ -168,22 +169,22 @@ def get_user_from_token_param(token: Optional[str], db: Session):
         if email:
             user = db.query(models.User).filter(models.User.email == email).first()
             if user:
-                return user
+                return user if session_current(user, payload) else None
 
         if user_id:
             user = db.query(models.User).filter(models.User.id == int(user_id)).first()
             if user:
-                return user
+                return user if session_current(user, payload) else None
 
         if sub:
             if str(sub).isdigit():
                 user = db.query(models.User).filter(models.User.id == int(sub)).first()
                 if user:
-                    return user
+                    return user if session_current(user, payload) else None
 
             user = db.query(models.User).filter(models.User.email == sub).first()
             if user:
-                return user
+                return user if session_current(user, payload) else None
 
     except Exception:
         return None

@@ -1669,3 +1669,18 @@ class PharmacyPayPalCheckout(Base):
     capture_id = Column(String(64), unique=True)
     expires_at = Column(DateTime, nullable=False)
     next_check = Column(DateTime, index=True)
+
+
+class TeamEmailChallenge(Base):
+    """At most one outstanding code per account and purpose, shared by all workers."""
+    __tablename__ = "team_email_challenges"
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    purpose = Column(String(12), primary_key=True)
+    handle = Column(String(64), nullable=False, unique=True)
+    digest = Column(String(64), nullable=True)
+    issued_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    window_start = Column(DateTime, nullable=False)
+    sends = Column(Integer, nullable=False)
+    failures = Column(Integer, nullable=False)
+    locked_until = Column(DateTime, nullable=True)

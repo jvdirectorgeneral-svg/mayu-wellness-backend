@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from database import SessionLocal
 from auth import SECRET_KEY, ALGORITHM
 import models
+from team_email import session_current
 
 security = HTTPBearer()
 optional_security = HTTPBearer(auto_error=False)
@@ -56,6 +57,9 @@ def get_current_user(
     # 🔥 NUEVO — CONTROL GLOBAL DE ACCESO
     if not getattr(user, "is_active", True):
         raise HTTPException(status_code=403, detail="Usuario desactivado")
+
+    if not session_current(user, payload):
+        raise HTTPException(status_code=401, detail="Vuelve a ingresar a Mayu Team con tu correo.")
 
     return user
 

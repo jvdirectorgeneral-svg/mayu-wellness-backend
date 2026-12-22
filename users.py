@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+import team_email as team
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, EmailStr
 from typing import Optional
@@ -480,14 +482,27 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     if not password_ok:
         raise HTTPException(status_code=401, detail="Contraseña incorrecta")
 
-    role = str(getattr(db_user, "role", "") or "").strip().lower()
-    if role in STAFF_ROLES or role == "superadmin" or payload.team_access_code is not None:
+    role = team.role(db_user)
+    if role in team.STAFF or payload.team_access_code is not None:
         require_team_code(payload.team_access_code)
+        if role not in team.SCREEN_ROLES:
+            raise HTTPException(403, "Cuenta sin acceso al equipo")
+        # Refresh after acquiring the same lock used for password changes.
+        prior = team.session_stamp(db_user)
+        account = team.lock_user(db, id=db_user.id)
+        if not account or not account.is_active or not secrets.compare_digest(prior, team.session_stamp(account)):
+            raise HTTPException(401, "Vuelve a iniciar sesión")
+        challenge = team.issue(db, account, "login")
+        return JSONResponse(status_code=202, content=challenge,
+                            headers={"Cache-Control": "no-store"})
+    return login_response(db_user)
 
-    token = create_access_token({
-        "sub": str(db_user.id),
-        "email": db_user.email,
-    })
+
+def login_response(db_user, stamp=None):
+    claims = {"sub": str(db_user.id), "email": db_user.email}
+    if stamp:
+        claims["team_verified"] = stamp
+    token = create_access_token(claims)
 
     return {
         "message": "Login exitoso",
@@ -497,9 +512,37 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     }
 
 
+@router.post("/mayu-team/verify-login")
+def verify_team_login(payload: team.VerifyLogin, response: Response, db: Session = Depends(get_db)):
+    user, stamp = team.verify_login(db, payload)
+    response.headers["Cache-Control"] = "no-store"
+    return login_response(user, stamp)
+
+
+@router.post("/mayu-team/recover", status_code=202)
+def recover_team_password(payload: team.Recovery, request: Request, background: BackgroundTasks):
+    verify_team_access(TeamAccessRequest(code=payload.team_access_code), request)
+    background.add_task(team.request_reset, SessionLocal, payload.email.strip().lower())
+    return {"message": team.GENERIC}
+
+
+@router.post("/mayu-team/reset-password")
+def reset_team_password(payload: team.Reset, db: Session = Depends(get_db)):
+    require_team_code(payload.team_access_code)
+    return team.change_password(db, payload)
+
+
+def _require_member_recovery(db, email):
+    # Staff must never use the separate consumer recovery codes, including old ones.
+    account = db.query(models.User).filter_by(email=email).first()
+    if account and team.role(account) in team.STAFF:
+        raise HTTPException(400, "Usa Cambiar contraseña en la pantalla de Mayu Team.")
+
+
 @router.post("/forgot-password")
 def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
+    _require_member_recovery(db, email)
 
     db_user = db.query(models.User).filter(models.User.email == email).first()
 
@@ -539,6 +582,7 @@ def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db
 @router.post("/verify-recovery-code")
 def verify_recovery_code(payload: VerifyRecoveryCodeRequest, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
+    _require_member_recovery(db, email)
     code = payload.code.strip()
 
     reset_code = (
@@ -569,6 +613,7 @@ def reset_password_with_code(
     db: Session = Depends(get_db),
 ):
     email = payload.email.strip().lower()
+    _require_member_recovery(db, email)
     code = payload.code.strip()
     new_password = payload.new_password.strip()
 
@@ -1078,25 +1123,3 @@ def delete_user_full(
             status_code=500,
             detail=f"Error eliminando usuario: {str(e)}",
         )
-
-
-@router.post("/recovery/reset-admin")
-def recovery_reset_admin(db: Session = Depends(get_db)):
-    admin = db.query(models.User).filter(
-        models.User.email == "admin@mayu.com"
-    ).first()
-
-    if not admin:
-        raise HTTPException(status_code=404, detail="Admin no encontrado")
-
-    admin.password = hash_password("Mayu2026")
-    admin.role = "superadmin"
-    admin.is_active = True
-
-    db.commit()
-    db.refresh(admin)
-
-    return {
-        "message": "Admin recuperado correctamente",
-        "email": admin.email,
-    }
