@@ -33,7 +33,8 @@ class ManualPayments(unittest.TestCase):
         for mod, attr in ((market,"upsert_marketing_contact"),(market,"send_marketplace_order_received_email"),
               (market,"notify_customer_order"),(market,"safe_send_push_to_roles"),(pay,"safe_send_push_to_roles"),
               (fulfillment,"safe_send_push_to_roles"),(fulfillment,"upsert_marketing_contact")):
-            self.enterContext(patch.object(mod,attr))
+            mocked=self.enterContext(patch.object(mod,attr))
+            if attr == "safe_send_push_to_roles": self.addCleanup(mocked.assert_not_called)
         self.team_wa=self.enterContext(patch.object(market,"notify_pharmacy_new_order"))
         self.team_card=self.enterContext(patch.object(pay,"notify_pharmacy_new_order"))
         self.mail_wa=self.enterContext(patch.object(market,"notify_pharmacy_purchase_confirmed"))

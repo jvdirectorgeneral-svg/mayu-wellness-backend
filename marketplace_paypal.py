@@ -380,7 +380,8 @@ def pharmacy_order_for_payment(db, payment, *, lock=False):
     if not ref:
         return None
     query = db.query(models.MarketplaceOrder).filter(
-        models.MarketplaceOrder.payment_method == (payment.provider or "paypal"),
+        models.MarketplaceOrder.payment_method.in_(
+            ("payphone", "whatsapp") if payment.provider == "payphone" else (payment.provider or "paypal",)),
         models.MarketplaceOrder.raw_payment_payload.contains(json.dumps(ref)))
     if lock:
         query = query.with_for_update().populate_existing()
@@ -417,6 +418,10 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
             "already_created": True,
         }
 
+    return _materialize_pharmacy_order(payment, db, manual_admin_id)
+
+
+def _materialize_pharmacy_order(payment, db, manual_admin_id, *, transfer=None):
     original_payload = get_original_payment_payload(payment)
     marketplace = original_payload.get("marketplace", {}) or {}
     buyer = original_payload.get("buyer", {}) or {}
@@ -507,8 +512,16 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
         or str(payment.id)
     )
 
+    if transfer:
+        if payment.provider != "payphone" or round(total * 100) != round(payment.amount * 100):
+            raise HTTPException(409, "Revisa el total de la reserva con Farmacia.")
+        if transfer["released"]:
+            debits = check_inventory(db, [(line["product"],line["quantity"]) for line in order_items_data], consume=True)
+            marketplace.update(inventory_debits=debits, inventory_reserved=True)
+        elif not marketplace.get("inventory_debits") or marketplace.get("inventory_reserved") is not True:
+            raise HTTPException(409, "Farmacia debe comprobar la reserva de inventario.")
     order = models.MarketplaceOrder(
-        order_code=generate_marketplace_order_code(),
+        order_code=payment.paypal_order_id if transfer else generate_marketplace_order_code(),
         user_id=payment.user_id,
         buyer_account_id=marketplace.get("buyer_account_id"),
         customer_name=buyer_name,
@@ -539,20 +552,21 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
         total=total,
         currency=payment.currency,
         created_at=payment.created_at,
-        payment_method=payment_provider,
-        payment_status="paid",
-        status="paid",
+        payment_method="whatsapp" if transfer else payment_provider,
+        payment_status="pending" if transfer else "paid",
+        status="created" if transfer else "paid",
         whatsapp_message=None,
         raw_payment_payload=json.dumps({
             "payment_provider": payment_provider,
             "payment_reference": payment_reference,
             "paypal_order_id": payment.paypal_order_id,
             "membership_payment_id": payment.id,
+            **({"payphone_handoff": transfer} if transfer else {}),
             "marketplace": marketplace,
             "buyer": buyer,
             "billing": billing,
         }),
-        paid_at=datetime.utcnow(),
+        paid_at=None if transfer else datetime.utcnow(),
     )
 
     db.add(order)
@@ -591,6 +605,10 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
         })
 
     db.flush()
+    if transfer:
+        add_tracking_history(db, order, "whatsapp_pending",
+            "PayPhone rechazado. Cliente solicitó continuar por WhatsApp con la misma referencia.", None)
+        return order
     order.whatsapp_message = build_marketplace_whatsapp_message(order)
     db.flush()
     upsert_marketing_contact(
@@ -609,13 +627,6 @@ def fulfill_pharmacy_payment_if_needed(payment: models.MembershipPayment, db: Se
     )
     if not manual_admin_id:
         notify_pharmacy_purchase_confirmed(db, order)
-    safe_send_push_to_roles(
-        db,
-        {"pharmacy_admin", "admin", "superadmin"},
-        "Nueva compra Farmacia",
-        f"Pedido {order.order_code} pagado por {buyer_name}.",
-    )
-
     loyalty_result = credit_marketplace_order_if_paid(db, order, sync_wallet=False)
     doctor_result = credit_marketplace_doctor_if_paid(db, order, sync_wallet=False)
 

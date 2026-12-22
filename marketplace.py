@@ -550,6 +550,7 @@ def order_to_dict(order: models.MarketplaceOrder):
         "total": order.total,
         "currency": order.currency,
         "payment_method": order.payment_method,
+        "continued_from_payphone": '"payphone_handoff"' in (order.raw_payment_payload or ""),
         "payment_status": order.payment_status,
         "paypal_capture_id": (json.loads(order.raw_payment_payload or "{}").get("paypal", {}).get("capture")
                               if payment_method == "paypal" else None),
@@ -915,7 +916,7 @@ def sync_marketplace_doctor_wallet_after_commit(
         return doctor_result
 
     google_sync = safe_update_doctor_google_wallet_object(doctor)
-    apple_sync = safe_send_doctor_apple_wallet_update_pushes(db, doctor)
+    apple_sync = None  # No purchase-triggered Apple push from this channel.
     commission = float(doctor_result.get("commission_earned") or 0)
     balance = round((doctor.commission_balance_cents or 0) / 100, 2)
     doctor_result["wallet_sync"] = {
@@ -948,7 +949,7 @@ def sync_marketplace_doctor_wallet_after_commit(
             <p><strong>Pedido:</strong> {order_code or '-'}</p>
             <p><strong>Comisión acreditada:</strong> ${commission:.2f} USD</p>
             <p><strong>Nuevo saldo pendiente:</strong> ${balance:.2f} USD</p>
-            <p>Tu tarjeta Wallet fue actualizada automáticamente.</p>
+            <p>Puedes consultar tu saldo en Doctor Prescriptor.</p>
           </div>
         </div>
         """),
@@ -1633,10 +1634,16 @@ def update_order_by_pharmacy_admin(
     """Confirmar el pago envía el correo de compra confirmada con la fecha original del pedido."""
     require_pharmacy_admin(current_user)
 
+    # Same lock order as the provider reconciliation worker: payment, then order.
+    prior = db.query(models.MarketplaceOrder.raw_payment_payload).filter_by(id=order_id).scalar()
+    transfer = json.loads(prior) if prior and '"payphone_handoff"' in prior else {}
+    if transfer.get("payphone_handoff"):
+        from routers.payphone import lock_payment
+        linked = lock_payment(db, transfer["membership_payment_id"])
     order = (
         db.query(models.MarketplaceOrder)
         .filter(models.MarketplaceOrder.id == order_id)
-        .with_for_update()
+        .with_for_update().populate_existing()
         .first()
     )
 
@@ -1649,6 +1656,11 @@ def update_order_by_pharmacy_admin(
         if payload.status in {"approved", "admin_approved"} and not order.admin_verified:
             if order.payment_status != "provider_review":
                 raise HTTPException(409, "PayPal aún no ha confirmado el cobro.")
+    if transfer.get("payphone_handoff") and order.status == "created" and (
+        payload.status == "cancelled" or (payload.status in {"approved","admin_approved"} and payload.payment_status == "paid")
+    ):
+        from pharmacy_handoff import prepare_admin_action
+        prepare_admin_action(db, linked, order, cancel=payload.status=="cancelled", actor=current_user.id)
     # A reversal is an operator decision, never a callback or a bank refund.
     if payload.status in {"cancelled","returned","refunded"}:
         return reverse_pharmacy_order(db, order, payload, current_user.id)
@@ -1728,14 +1740,7 @@ def update_order_by_pharmacy_admin(
     if newly_paid:
         notify_pharmacy_purchase_confirmed(db, order)
 
-    if status_changed and payload.status in {"approved", "admin_approved"}:
-        safe_send_push_to_roles(
-            db,
-            {"pharmacy_logistics", "logistics"},
-            "Pedido listo para preparar",
-            f"El pedido {order.order_code} fue aprobado por Farmacia.",
-        )
-    elif status_changed and payload.status == "cancelled":
+    if status_changed and payload.status == "cancelled":
         notify_customer_order(
             db,
             order,

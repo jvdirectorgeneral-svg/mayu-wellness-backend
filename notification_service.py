@@ -427,8 +427,6 @@ def notify_customer_order(
         digest = sha256(f"{email}\n{body}".encode()).hexdigest()
         idempotency_key = f"marketplace-tracking/{order.id}/{digest}"
     sent = safe_send_email(email, subject, body, idempotency_key=idempotency_key)
-    if not include_shipping or sent:
-        safe_send_push_to_user(db, order.user_id, subject, message)
     return sent
 
 

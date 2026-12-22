@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 import pharmacy_payment_window as window
+import pharmacy_handoff as handoff
 import time
 import json
 import html
@@ -16,7 +17,7 @@ from pharmacy_checkout_privacy import checkout_consent
 from pharmacy_offers import active_offers, price_line, quantities
 from pharmacy_shipping import DESTINATION_DESCRIPTION, validate_shipping_channel
 from pharmacy_billing import BILLING_RULE, pharmacy_amounts, pharmacy_shipping, validate_pharmacy_billing
-from fastapi import APIRouter, Depends, HTTPException, Form
+from fastapi import APIRouter, Depends, HTTPException, Form, Request
 from fastapi.responses import RedirectResponse, HTMLResponse, Response
 from pydantic import Field, StrictInt, BaseModel
 from sqlalchemy.orm import Session
@@ -1031,10 +1032,8 @@ def confirm_marketplace_payphone_payment(
     db.refresh(payment)
 
     if logistics_notified:
-        if not pharmacy_fulfillment.get("already_created"):
+        if not pharmacy_fulfillment.get("already_created") or json.loads(order.raw_payment_payload or "{}").get("payphone_handoff"):
             notify_pharmacy_purchase_confirmed(db, order)
-        safe_send_push_to_roles(db, {"pharmacy_logistics", "logistics"}, "Pedido listo para preparar",
-                                f"El pedido {order.order_code} fue aprobado por Farmacia.")
 
     if pharmacy_fulfillment and pharmacy_fulfillment.get("loyalty"):
         pharmacy_fulfillment["loyalty"] = sync_marketplace_loyalty_wallet_after_commit(
@@ -1235,6 +1234,9 @@ def list_pending_pharmacy_payphone_payments(
             "buyer_name": buyer.get("name"),
             "buyer_phone": buyer.get("phone"),
             "buyer_email": buyer.get("email"),
+            "city": buyer.get("city"),
+            "address": buyer.get("address"),
+            "delivery_notes": buyer.get("delivery_notes"),
             "doctor_prescriber_identifier": marketplace.get("doctor_prescriber_identifier"),
             "items": marketplace.get("items") or [],
         })
@@ -1368,7 +1370,7 @@ def reconcile_due_pharmacy_payment(sessions=SessionLocal, now=None):
         # Claim a single lookup across workers, then release the database lock before HTTP.
         payment = db.query(P).filter(
             P.provider == "payphone", P.payment_type == "marketplace_pharmacy",
-            P.status.in_(("pending", "provider_failed")), P.admin_verified.is_(False),
+            P.status.in_(("pending", "provider_failed", handoff.PENDING)), P.admin_verified.is_(False),
             P.paid_at.is_(None), P.order_id.is_(None),
             (P.pharmacy_payphone_check_at <= now) |
             (P.pharmacy_payphone_check_at.is_(None) & (P.created_at >= now - timedelta(days=2))),
@@ -1403,6 +1405,16 @@ def reconcile_due_pharmacy_payment(sessions=SessionLocal, now=None):
         status, transaction_ids = evidence
         with sessions() as db:
             payment = lock_payment(db, payment_id)
+            if payment and payment.status == handoff.PENDING:
+                order = pharmacy_order_for_payment(db, payment, lock=True)
+                if order and order.payment_status == "pending" and order.status == "created":
+                    if status == "provider_review":
+                        handoff.mark_review(db, payment, order)
+                    elif now >= closes:
+                        # The WhatsApp order owns the original debit until staff resolve it.
+                        payment.pharmacy_payphone_check_at = datetime.max
+                    db.commit()
+                return True
             if (not payment or payment.status not in {"pending", "provider_failed"} or payment.paid_at
                     or payment.admin_verified or payment.order_id or pharmacy_order_for_payment(db, payment)):
                 return True
@@ -1488,6 +1500,8 @@ def admin_confirm_pharmacy_payphone_payment(
     ensure_not_declined(payment)
     if payment.status == window.WAITING:
         raise HTTPException(409, "Todavía no se inició el pago.")
+    if payment.status.startswith("whatsapp_"):
+        raise HTTPException(409, "Esta referencia pasó a WhatsApp. Actualiza la lista de pedidos.")
     existing = pharmacy_order_for_payment(db, payment, lock=True)
     if existing and existing.status in {"cancelled","returned","refunded"}:
         raise HTTPException(409, "El pedido ya está cerrado.")
@@ -1495,6 +1509,12 @@ def admin_confirm_pharmacy_payphone_payment(
         return {"success": True, "payment_status":"paid","already_confirmed":True}
     if existing and existing.status in {"shipped","delivered","prepared"}:
         raise HTTPException(409, "Revisa este pedido que ya pasó a Logística.")
+    if existing and existing.payment_status == "provider_review" and json.loads(existing.raw_payment_payload or "{}").get("payphone_handoff"):
+        if payment.status != "provider_review" or existing.payment_method != "payphone":
+            raise HTTPException(409, "Revisa el canal de pago.")
+        existing.payment_status = "paid"
+        existing.paid_at = datetime.utcnow()
+        db.flush()
     if not payment.admin_verified_by or not payment.admin_verified or payment.status not in {"paid","verified"}:
         payment.status = "paid"
         payment.paid_at = datetime.utcnow()
@@ -1664,11 +1684,16 @@ def pharmacy_advisor_url(reference, *, amount=None, verify_only=False):
     return "https://wa.me/593960245139?text=" + quote(message, safe="")
 
 
-def pharmacy_failed_page(reference=None):
+def pharmacy_failed_page(reference=None, transfer_id=None):
     action = ""
     if reference:
         url = html.escape(pharmacy_advisor_url(reference), quote=True)
         action = f'<a class="advisor" rel="noreferrer" href="{url}">Continuar por WhatsApp con una asesora</a>'
+    if transfer_id:
+        action = (f'<form method="post" action="/payphone/response/{int(transfer_id)}/whatsapp">'
+                  '<button style="color:white;background:#087749;font:inherit;font-weight:700;'
+                  'border:0;border-radius:1rem;padding:1rem;cursor:pointer">'
+                  'Continuar por WhatsApp con una asesora</button></form>')
     return HTMLResponse((_CHECKOUT_TEMPLATES / "pharmacy_payment_failed.html").read_text()
                         .replace("{{advisor}}", action)
                         .replace("{{catalog}}", window.PUBLIC_MARKETPLACE),
@@ -1711,7 +1736,10 @@ def payphone_response(
             if (payment.status in {"provider_failed", "not_confirmed", window.EXPIRED}
                     and not (payment.paid_at or payment.admin_verified or payment.order_id or order)
                     and not json.loads(payment.raw_payload).get("approval_after_decline")):
-                return pharmacy_failed_page(clientTransactionId)
+                checkout = get_original_payment_payload(payment)["checkout_window"]
+                can_continue = (checkout.get("return_hash") and handoff.eligible(payment, json.loads(payment.raw_payload))
+                                and payment.created_at >= window.utcnow() - timedelta(days=1))
+                return pharmacy_failed_page(clientTransactionId, payment.id if can_continue else None)
             return pharmacy_review_page(clientTransactionId, allow_inquiry=(
                 payment.status == "failed" and not (order or payment.paid_at or payment.admin_verified or payment.order_id)))
         # Provider evidence is only advisory. A transient error must not change a decision.
@@ -1811,7 +1839,15 @@ def pharmacy_reservation_status(payment_id: int, key: str = Form(..., max_length
     outcome = "pending"
     advisor = None
     late_approval = p.status in {"not_confirmed", window.EXPIRED} and json.loads(p.raw_payload).get("approval_after_decline")
-    if late_approval:
+    raw = json.loads(p.raw_payload)
+    can_transfer = (handoff.eligible(p, raw) and bool(checkout.get("attempted_at"))
+                    and p.created_at >= window.utcnow() - timedelta(days=1))
+    if p.status.startswith("whatsapp_"):
+        order = pharmacy_order_for_payment(db,p)
+        outcome, title, msg = handoff.receipt(p,order)
+        if p.status == handoff.PENDING and order and order.payment_status == "pending":
+            advisor = handoff.link(order)
+    elif late_approval:
         title, msg = "Pago en revisión", "Mayu está revisando un posible cobro. No vuelvas a pagar."
     elif waiting:
         title, msg = "Inicia tu pago", "Tienes 15 minutos desde que se creó la reserva para iniciar el pago. Si no lo inicias, los productos volverán al inventario."
@@ -1843,14 +1879,35 @@ def pharmacy_reservation_status(payment_id: int, key: str = Form(..., max_length
             and not (late_approval or p.paid_at or p.admin_verified or p.order_id)):
         advisor = pharmacy_advisor_url(p.paypal_order_id, amount=p.amount, verify_only=outcome != "declined")
     return {"outcome": outcome, "title": title, "message": msg, "reference": p.paypal_order_id,
+            "can_transfer": bool(can_transfer), "whatsapp_pending": p.status == handoff.PENDING,
             "advisor_url": advisor, "retryable_decline": p.status == "provider_failed",
             "amount": f"{p.amount:.2f}", "can_start": waiting or started, "started": started,
             "remaining_seconds": max(0, math.ceil((p.created_at + window.WINDOW - window.utcnow()).total_seconds())) if waiting else None}
 
 
+@router.post("/marketplace/reservas/{payment_id}/whatsapp")
+def continue_via_whatsapp(payment_id: int, key: str = Form(..., max_length=100), db: Session = Depends(get_db)):
+    payment, checkout = gated_payment(db, payment_id, key)
+    return handoff.transfer_response(db, payment, checkout, provider_sale_outcome)
+
+
+@router.post("/response/{payment_id}/whatsapp")
+def continue_after_return(payment_id: int, request: Request, db: Session = Depends(get_db)):
+    # A public return URL is never proof that the visitor owns the reservation.
+    cookie = request.cookies.get("mayu_return")
+    payment = lock_payment(db, payment_id)
+    if not payment or payment.provider != "payphone" or payment.payment_type != "marketplace_pharmacy":
+        return pharmacy_failed_page()
+    checkout = get_original_payment_payload(payment).get("checkout_window") or {}
+    if not cookie or not secrets.compare_digest(checkout.get("return_hash", ""), window.digest(cookie)):
+        return pharmacy_failed_page(payment.paypal_order_id)
+    return handoff.transfer_response(db, payment, checkout, provider_sale_outcome)
+
+
 @router.post("/marketplace/reservas/{payment_id}/iniciar")
 def start_pharmacy_reservation(payment_id: int, key: str = Form(..., max_length=100), db: Session = Depends(get_db)):
     p, checkout = gated_payment(db, payment_id, key)
+    nonce = None
     back = f"{window.CHECKOUT_BASE}/{payment_id}#{key}"
     if p.paid_at or p.admin_verified or p.order_id:
         return RedirectResponse(back, status_code=303)
@@ -1889,6 +1946,8 @@ def start_pharmacy_reservation(payment_id: int, key: str = Form(..., max_length=
                 f'<a href="{html.escape(back, quote=True)}">Volver a mi reserva</a></html>',status_code=503,
                 headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
         checkout["attempted_at"] = now.isoformat() + "Z"
+        nonce = secrets.token_urlsafe(24)
+        checkout["return_hash"] = window.digest(nonce)
         original["checkout_window"] = checkout
         original["payphone"] = data
         p.raw_payload = json.dumps(original)
@@ -1898,4 +1957,8 @@ def start_pharmacy_reservation(payment_id: int, key: str = Form(..., max_length=
         target = get_original_payment_payload(p)["payphone"]["link"]
     else:
         return RedirectResponse(back, status_code=303)
-    return RedirectResponse(target, status_code=303)
+    response = RedirectResponse(target, status_code=303)
+    if nonce:
+        response.set_cookie("mayu_return", nonce, secure=True, httponly=True, samesite="strict",
+                            path=f"/payphone/response/{payment_id}/whatsapp", max_age=86400)
+    return response

@@ -42,6 +42,35 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
         self.assertEqual(composed, mail.SHIPPING_CALL_NOTICE + "\n" + extra)
         self.assertEqual(mail.shipment_notes(composed), composed)
 
+    def test_marketplace_credits_do_not_generate_customer_or_doctor_push(self):
+        import pharmacy_loyalty as loyalty
+        from unittest.mock import MagicMock
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.side_effect = [
+            SimpleNamespace(points_balance=120), SimpleNamespace(id=8),
+            SimpleNamespace(name="Prueba", email="demo@example.invalid",
+                            doctor_code="demo", commission_balance_cents=1200),
+        ]
+        blocked = [self.enterContext(patch.object(module, name)) for module, name in (
+            (loyalty, "safe_send_push_to_pharmacy_customer"),
+            (loyalty, "safe_send_apple_wallet_update_pushes"),
+            (loyalty, "safe_notify_google_wallet_points"),
+            (market, "safe_send_doctor_apple_wallet_update_pushes"),
+        )]
+        self.enterContext(patch.object(loyalty, "safe_update_google_wallet_object", return_value={}))
+        self.enterContext(patch.object(market, "safe_update_doctor_google_wallet_object", return_value={}))
+        email = self.enterContext(patch.object(market, "safe_send_email", return_value=True))
+        result = loyalty.sync_marketplace_loyalty_wallet_after_commit(db, {
+            "credited": True, "points_earned": 10, "card_id": 1, "customer_id": 8,
+        })
+        self.assertEqual(result["points_balance"], 120)
+        market.sync_marketplace_doctor_wallet_after_commit(db, {
+            "credited": True, "doctor_id": 2, "commission_earned": 1.25,
+        }, "MP-DEMO")
+        self.assertEqual(email.call_args.args[0], "demo@example.invalid")
+        for push in blocked:
+            push.assert_not_called()
+
     def test_whatsapp_card_and_logistics(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
@@ -50,8 +79,8 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
             model.__table__.create(engine)
         db = self.enterContext(Session(engine))
         sent = self.enterContext(patch.object(mail, 'safe_send_email', return_value=True))
-        self.enterContext(patch.object(market, 'safe_send_push_to_roles'))
-        self.enterContext(patch.object(mail, 'safe_send_push_to_user'))
+        roles_push = self.enterContext(patch.object(market, 'safe_send_push_to_roles'))
+        customer_push = self.enterContext(patch.object(mail, 'safe_send_push_to_user'))
         admin = SimpleNamespace(id=1, role='pharmacy_admin')
         stockroom = SimpleNamespace(id=2, role='pharmacy_logistics')
         instant = datetime(2026, 12, 9, 3, 30)
@@ -115,6 +144,8 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
         sent.assert_called_once()
         _, subject, delivered = sent.call_args.args
         self.assertEqual(order.shipping_notes, mail.SHIPPING_CALL_NOTICE)
+        customer_push.assert_not_called()
+        roles_push.assert_not_called()
         self.assertNotIn(mail.SHIPPING_CALL_NOTICE, delivered)
         self.assertEqual(subject, 'Mayu, pedido entregado')
         self.assertIn('bgcolor="#E1F2EF"', delivered)

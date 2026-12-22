@@ -66,7 +66,7 @@ class CheckoutWindowTests(unittest.TestCase):
         self.provider.return_value = {"link": "https://example.invalid/pay", "sent_body": {
             "oneTime": True, "expireIn": 1, "clientTransactionId": self.ref}}
         with patch.object(window, "utcnow", return_value=self.at):
-            api.start_pharmacy_reservation(self.id, self.key, self.db)
+            self.start_response = api.start_pharmacy_reservation(self.id, self.key, self.db)
 
     def reconcile(self, seconds, response):
         with patch.object(api.requests, "get") as get:
@@ -79,6 +79,154 @@ class CheckoutWindowTests(unittest.TestCase):
     def sale(self, **changes):
         return {**{"statusCode": 2, "transactionStatus": "Canceled", "amount": 1700,
                    "clientTransactionId": self.ref, "transactionId": 123, "currency": "USD"}, **changes}
+
+
+    def enable_handoff(self):
+        import marketplace as market
+        import marketplace_paypal as fulfillment
+        for cls in (models.MarketplaceOrderItem, models.MarketplaceOrderTrackingHistory):
+            cls.__table__.create(self.db.get_bind())
+        for mod, attr in [(market, "notify_customer_order"),(market,"credit_marketplace_order_if_paid"),
+                          (market,"credit_marketplace_doctor_if_paid"),(market,"upsert_marketing_contact"),
+                          (api,"notify_pharmacy_purchase_confirmed"),(fulfillment,"credit_marketplace_order_if_paid"),
+                          (fulfillment,"credit_marketplace_doctor_if_paid")]:
+            self.enterContext(patch.object(mod, attr, return_value=None))
+        self.mail = self.enterContext(patch.object(market,"notify_pharmacy_purchase_confirmed"))
+        self.lookup = self.enterContext(patch.object(api, "provider_sale_outcome",return_value=("provider_failed", ["123"])))
+        self.start_link()
+
+    def transfer(self):
+        return api.continue_via_whatsapp(self.id, self.key, self.db)
+
+    def approve(self, order, cancel=False):
+        import marketplace as market
+        data = market.MarketplaceOrderAdminUpdate(status="cancelled" if cancel else "admin_approved",
+            payment_status=None if cancel else "paid", shipping_notes="Verificación de prueba")
+        return market.update_order_by_pharmacy_admin(order.id,data,self.db,self.user)
+
+    def test_return_only_owner_can_continue(self):
+        from types import SimpleNamespace
+        from http.cookies import SimpleCookie
+        self.enable_handoff()
+        self.reconcile(30,self.sale())
+        cookie = SimpleCookie(self.start_response.headers["set-cookie"])["mayu_return"]
+        self.assertTrue(cookie["httponly"] and cookie["secure"])
+        self.assertEqual(cookie["path"],f"/payphone/response/{self.id}/whatsapp")
+        for cookies in ({},{"mayu_return":"unrelated"}):
+            response = api.continue_after_return(self.id,SimpleNamespace(cookies=cookies),self.db)
+            self.assertNotIn(b"Producto de prueba",response.body)
+            self.assertEqual(self.db.query(models.MarketplaceOrder).count(),0)
+        owned = SimpleNamespace(cookies={"mayu_return":cookie.value})
+        self.assertEqual(api.continue_after_return(self.id,owned,self.db).status_code,303)
+        self.assertEqual(self.transfer().status_code,303)
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(),1)
+        self.assertEqual(self.balances(),(4,80))
+
+    def test_transfer_same_reference_once_and_confirm_manually(self):
+        import marketplace as market
+        self.enable_handoff()
+        with self.assertRaises(HTTPException):
+            api.continue_via_whatsapp(self.id, "otra", self.db)
+        self.assertEqual(self.transfer().status_code,409)
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(),0)
+        self.reconcile(30,self.sale())
+        self.assertTrue(api.pharmacy_reservation_status(self.id,self.key,self.db)["can_transfer"])
+        for _ in range(2):
+            response = self.transfer()
+            self.assertEqual(response.status_code,303)
+            location = urlsplit(response.headers['location'])
+            self.assertEqual((location.scheme,location.netloc,location.path),("https","wa.me","/593960245139"))
+            message = parse_qs(location.query)['text'][0]
+            for expected in (self.ref, "USD 17.00", "2 × Aceite de prueba","3 × Producto de prueba"):
+                self.assertIn(expected,message)
+            self.assertNotIn(self.key,message)
+            self.assertNotIn('demo@example.invalid',message)
+        self.assertEqual(self.balances(), (4,80))
+        order = self.db.query(models.MarketplaceOrder).one()
+        self.assertEqual((order.order_code,order.payment_status,order.payment_method,order.admin_verified),(self.ref,"pending","whatsapp",False))
+        self.assertEqual(api.list_pending_pharmacy_payphone_payments(self.db,self.user)['items'],[])
+        staff=SimpleNamespace(id=7,role="pharmacy_logistics",is_active=True)
+        self.assertFalse(market.get_admin_orders(self.db,staff)['items'])
+        self.assertTrue(market.get_admin_orders(self.db,self.user)['items'][0]['continued_from_payphone'])
+        for f in [api.admin_confirm_pharmacy_payphone_payment,api.admin_decline_pharmacy_payphone_payment]:
+            with self.assertRaises(HTTPException):
+                f(self.id,self.db,self.user)
+        self.assertTrue(api.pharmacy_reservation_status(self.id,self.key,self.db)["whatsapp_pending"])
+        self.assertNotIn("example.invalid/pay",api.start_pharmacy_reservation(self.id,self.key,self.db).headers["location"])
+        self.reconcile(4300,self.sale())
+        self.assertEqual(self.balances(),(4,80))
+        self.mail.assert_not_called()
+        self.approve(order)
+        self.approve(order)
+        self.mail.assert_called_once()
+        self.assertEqual(self.transfer().status_code,409)
+        self.assertEqual(api.pharmacy_reservation_status(self.id,self.key,self.db)['outcome'],"paid")
+        self.assertEqual(len(market.get_admin_orders(self.db,staff)['items']),1)
+        self.assertEqual(self.balances(),(4,80))
+
+    def test_released_then_requested_rechecks_inventory_and_cancel_restores_once(self):
+        self.enable_handoff()
+        self.reconcile(4300,self.sale())
+        self.assertEqual(self.balances(),(7,100))
+        product=self.db.get(models.MarketplaceProduct,2)
+        product.stock=1
+        self.db.commit()
+        self.assertEqual(self.transfer().status_code,409)
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(),0)
+        product.stock=7
+        self.db.commit()
+        self.assertEqual(self.transfer().status_code,303)
+        self.assertEqual(self.balances(),(4,80))
+        order=self.db.query(models.MarketplaceOrder).one()
+        self.approve(order,cancel=True)
+        self.approve(order,cancel=True)
+        self.assertEqual(self.balances(),(7,100))
+        self.assertEqual(self.transfer().status_code,409)
+        self.assertFalse(api.pharmacy_reservation_status(self.id,self.key,self.db)['whatsapp_pending'])
+        self.mail.assert_not_called()
+
+    def test_late_approval_blocks_whatsapp_and_never_duplicates_order(self):
+        self.enable_handoff()
+        self.reconcile(20,self.sale())
+        self.assertEqual(self.transfer().status_code,303)
+        order=self.db.query(models.MarketplaceOrder).one()
+        self.lookup.return_value=None
+        with self.assertRaises(HTTPException): self.approve(order)
+        self.lookup.return_value=("provider_review",["123","456"])
+        with self.assertRaises(HTTPException): self.approve(order)
+        self.mail.assert_not_called()
+        self.assertEqual((order.payment_status,order.payment_method),("provider_review","payphone"))
+        self.assertEqual(self.transfer().status_code,409)
+        api.admin_confirm_pharmacy_payphone_payment(self.id,self.db,self.user)
+        self.assertEqual((order.payment_status,order.payment_method),("paid","payphone"))
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(),1)
+        self.assertEqual(self.balances(),(4,80))
+
+    def test_network_outage_does_not_authorize_a_transfer_or_a_manual_payment(self):
+        self.enable_handoff()
+        self.reconcile(30,self.sale())
+        self.lookup.return_value = None
+        self.assertEqual(self.transfer().status_code,409)
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(),0)
+        self.lookup.return_value = ("provider_failed", ["123"])
+        self.assertEqual(self.transfer().status_code,303)
+        order=self.db.query(models.MarketplaceOrder).one()
+        self.lookup.return_value = None
+        with self.assertRaises(HTTPException):
+            self.approve(order)
+        self.assertFalse(order.admin_verified)
+        self.assertEqual(self.balances(),(4,80))
+        self.mail.assert_not_called()
+
+    def test_no_transfer_for_unverified_or_approved(self):
+        self.enable_handoff()
+        self.reconcile(1,self.sale())
+        for outcome in (None,("provider_review",["123","456"])):
+            self.lookup.return_value=outcome
+            self.assertEqual(self.transfer().status_code,409)
+        self.assertFalse(api.pharmacy_reservation_status(self.id,self.key,self.db)['can_transfer'])
+        self.assertEqual(self.db.query(models.MarketplaceOrder).count(),0)
+        self.assertEqual(self.balances(),(4,80))
 
     def test_confirmed_decline_releases_once_after_last_possible_retry(self):
         self.start_link()

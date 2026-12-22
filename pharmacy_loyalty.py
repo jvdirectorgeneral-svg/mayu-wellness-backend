@@ -671,28 +671,13 @@ def sync_marketplace_loyalty_wallet_after_commit(
     if not card or not customer:
         return loyalty_result
 
-    accreditation_message = (
-        f"Se acreditaron {points_earned} puntos. "
-        f"Tu nuevo saldo es {card.points_balance} puntos."
-    )
-    push_result = safe_send_push_to_pharmacy_customer(
-        db=db,
-        pharmacy_customer_id=customer.id,
-        title="Acreditación de puntos Mayu",
-        message=accreditation_message,
-    )
-    wallet_sync = {
-        "apple": safe_send_apple_wallet_update_pushes(db, card),
-        "google": safe_update_google_wallet_object(customer, card),
-        "google_notification": safe_notify_google_wallet_points(
-            customer,
-            card,
-            "Acreditación de puntos Mayu",
-            accreditation_message,
-        ),
+    # Marketplace purchases send transactional emails only. Preserve the balance
+    # and the silent object update without an app or wallet notification.
+    loyalty_result["push"] = None
+    loyalty_result["wallet_sync"] = {
+        "apple": None, "google": safe_update_google_wallet_object(customer, card),
+        "google_notification": None,
     }
-    loyalty_result["push"] = push_result
-    loyalty_result["wallet_sync"] = wallet_sync
     loyalty_result["points_balance"] = card.points_balance
     return loyalty_result
 

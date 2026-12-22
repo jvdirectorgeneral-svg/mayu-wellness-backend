@@ -2,6 +2,11 @@
  const base = location.pathname.replace(/\/$/, ''), key = location.hash.slice(1);
  const form = document.querySelector('form'), title = document.querySelector('h1'), msg = document.querySelector('#message');
  const advisor = document.querySelector('#advisor');
+ const handoff = document.querySelector('#handoff');
+ if (handoff) {
+   handoff.action = base + '/whatsapp';
+   handoff.elements.key.value = key;
+ }
  function help() {
    if (!advisor) return;
    advisor.href='https://wa.me/593960245139?text='+encodeURIComponent('Hola, quisiera hablar con una asesora de Farmacia Mayu. No pude consultar mi pago de PayPhone. ¿Podemos revisar si hubo un cobro antes de continuar por WhatsApp?');
@@ -15,6 +20,7 @@
  async function status() {
    const current = ++generation;
    if (advisor) advisor.style.display = 'none';
+   if (handoff) handoff.hidden = true;
    clearTimeout(timer);
    try {
      const r = await fetch(base + '/estado', {method:'POST', body:new URLSearchParams({key}), cache:'no-store'});
@@ -26,10 +32,16 @@
      msg.textContent=data.message;
      document.querySelector('#ref').textContent='Referencia '+data.reference+' · '+data.amount+' USD';
      form.hidden=!data.can_start;
-     if (advisor && (data.outcome === 'declined' || data.started || !data.can_start)
+     const transfer = handoff && data.can_transfer === true && data.outcome === 'declined';
+     if (transfer) {
+       handoff.querySelector('button').textContent = 'Continuar pago por WhatsApp';
+       handoff.hidden = false;
+       msg.textContent = 'Tu pedido ya está registrado. Puedes continuar con una asesora de Farmacia Mayu. Si ves un débito, espera a que lo verifiquemos antes de pagar.';
+     }
+     if (!transfer && advisor && (data.outcome === 'declined' || data.started || !data.can_start)
          && /^https:\/\/wa\.me\/593960245139\?text=/.test(data.advisor_url)) {
        advisor.href=data.advisor_url;
-       advisor.textContent=data.outcome === 'declined' ? 'Continuar por WhatsApp con una asesora' : '¿Problemas con el pago? Consultar por WhatsApp';
+       advisor.textContent=data.whatsapp_pending ? 'Abrir pedido en WhatsApp' : data.outcome === 'declined' ? 'Continuar por WhatsApp con una asesora' : '¿Problemas con el pago? Consultar por WhatsApp';
        advisor.hidden=false;
        advisor.style.display='block';
      }
