@@ -24,6 +24,7 @@ import cloudinary
 import cloudinary.uploader
 
 from database import SessionLocal
+import pharmacy_access as access
 from dependencies import get_current_user, get_checkout_user
 import models
 from marketing_contacts import upsert_marketing_contact
@@ -161,51 +162,15 @@ def get_db():
 
 
 def require_pharmacy_admin(current_user: models.User):
-    if not current_user:
-        raise HTTPException(status_code=401, detail="No autenticado")
-
-    if not getattr(current_user, "is_active", True):
-        raise HTTPException(status_code=403, detail="Usuario inactivo")
-
-    if current_user.role not in {"superadmin", "admin", "pharmacy_admin"}:
-        raise HTTPException(status_code=403, detail="Acceso solo para Farmacia Mayu")
-
-
-def require_pharmacy_admin_or_logistics(current_user: models.User):
-    if not current_user:
-        raise HTTPException(status_code=401, detail="No autenticado")
-
-    if not getattr(current_user, "is_active", True):
-        raise HTTPException(status_code=403, detail="Usuario inactivo")
-
-    if current_user.role not in {
-        "superadmin",
-        "admin",
-        "pharmacy_admin",
-        "pharmacy_logistics",
-        "logistics",
-    }:
-        raise HTTPException(
-            status_code=403,
-            detail="Acceso solo para Farmacia o Logística Mayu",
-        )
+    access.require_any(current_user, access.ADMIN)
 
 
 def require_pharmacy_logistics(current_user: models.User):
-    if not current_user:
-        raise HTTPException(status_code=401, detail="No autenticado")
+    access.require_any(current_user, access.LOGISTICS)
 
-    if not getattr(current_user, "is_active", True):
-        raise HTTPException(status_code=403, detail="Usuario inactivo")
 
-    if current_user.role not in {
-        "superadmin",
-        "admin",
-        "pharmacy_admin",
-        "pharmacy_logistics",
-        "logistics",
-    }:
-        raise HTTPException(status_code=403, detail="Acceso solo para logística")
+def require_catalog(current_user: models.User):
+    access.require_any(current_user, access.CATALOG)
 
 
 def category_to_dict(category: models.MarketplaceCategory):
@@ -300,7 +265,7 @@ class StockBalanceInput(BaseModel):
 @router.post("/inventory/pools")
 def configure_stock_pool(payload: StockPoolInput, db: Session = Depends(get_db),
                          current_user: models.User = Depends(get_current_user)):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
     catalog_lock(db)
     name = payload.name.strip()
     ids = {v.product_id for v in payload.presentations}
@@ -334,7 +299,7 @@ def configure_stock_pool(payload: StockPoolInput, db: Session = Depends(get_db),
 @router.put("/inventory/pools/{pool_id}/balance")
 def set_stock_balance(pool_id: int, payload: StockBalanceInput, db: Session = Depends(get_db),
                       current_user: models.User = Depends(get_current_user)):
-    require_pharmacy_admin_or_logistics(current_user)
+    require_catalog(current_user)
     if payload.balance < 0:
         raise HTTPException(status_code=400, detail="El saldo no puede ser negativo")
     pool = db.query(models.MarketplaceStockPool).filter_by(id=pool_id).with_for_update().first()
@@ -406,7 +371,7 @@ def set_bulk_stock_balances(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
     changes = {(item.kind, item.id): item for item in payload.changes}
     if not changes or len(changes) != len(payload.changes) or len(changes) > 5000:
         raise HTTPException(status_code=422, detail="La lista de saldos es inválida o contiene duplicados.")
@@ -970,7 +935,7 @@ def upload_marketplace_image(
     file: UploadFile = File(...),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
 
     if file.content_type not in ["image/jpeg", "image/png", "image/webp"]:
         raise HTTPException(status_code=400, detail="Solo se permiten imágenes JPG, PNG o WEBP")
@@ -1018,7 +983,7 @@ def get_admin_categories(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
 
     categories = (
         db.query(models.MarketplaceCategory)
@@ -1035,7 +1000,7 @@ def create_category(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
 
     name = payload.name.strip()
 
@@ -1074,7 +1039,7 @@ def update_category(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
 
     category = (
         db.query(models.MarketplaceCategory)
@@ -1126,7 +1091,7 @@ def delete_category(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
     catalog_lock(db)
 
     category = (
@@ -1186,7 +1151,7 @@ def get_admin_products(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
 
     products = (
         db.query(models.MarketplaceProduct).options(selectinload(models.MarketplaceProduct.stock_presentation).selectinload(models.MarketplaceStockPresentation.pool), selectinload(models.MarketplaceProduct.category_rel))
@@ -1204,7 +1169,7 @@ def create_product(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
 
     name = payload.name.strip()
 
@@ -1262,7 +1227,7 @@ def update_product(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
 
     catalog_lock(db)
     product = (
@@ -1326,7 +1291,7 @@ def delete_product(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    require_pharmacy_admin(current_user)
+    require_catalog(current_user)
     catalog_lock(db)
 
     product = (
@@ -1518,8 +1483,9 @@ def get_marketplace_order(
         .first()
     )
 
-    staff = current_user.role in {"superadmin","admin","pharmacy_admin"}
-    assigned = order and current_user.role in {"pharmacy_logistics","logistics"} and order.admin_verified and order.payment_status == "paid"
+    granted = getattr(current_user, "pharmacy_modules", access.NONE)
+    staff = access.ADMIN in granted
+    assigned = order and access.LOGISTICS in granted and order.admin_verified and order.payment_status == "paid"
     if not order or not (staff or assigned or order.buyer_account_id == current_user.id):
         raise HTTPException(404, "Orden no encontrada")
     return order_to_dict(order)
@@ -1567,10 +1533,10 @@ def get_admin_orders(
     current_user: models.User = Depends(get_current_user),
 ):
     """Lista los pedidos y la nota de envío de Servientrega que se muestra al registrar la guía."""
-    require_pharmacy_admin_or_logistics(current_user)
+    granted = access.require_any(current_user, access.ADMIN, access.LOGISTICS)
 
     query = db.query(models.MarketplaceOrder)
-    if current_user.role in {"pharmacy_logistics", "logistics"}:
+    if access.ADMIN not in granted:
         query = query.filter_by(admin_verified=True, payment_status="paid")
     orders = query.order_by(models.MarketplaceOrder.id.desc()).all()
 
@@ -1891,7 +1857,7 @@ def admin_sales_reports(desde: Optional[date] = None,
     from fastapi.responses import JSONResponse
     from pharmacy_sales_report import build
     from pharmacy_report_files import export_pdf, export_xlsx
-    require_pharmacy_admin(current_user)
+    access.require_any(current_user, access.ADMIN, access.CATALOG)
     data=build(db,desde,hasta)
     db.rollback()  # end the read-only snapshot before formatting either download
     return JSONResponse(dict(desde=str(data['start']),hasta=str(data['end']),apertura=str(data['launched']),

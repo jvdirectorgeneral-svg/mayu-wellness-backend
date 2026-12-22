@@ -33,6 +33,7 @@ from auth import (
     verify_password,
 )
 from database import get_db
+import pharmacy_access as access
 from dependencies import get_current_user
 from member_cards import (
     BASE_PUBLIC_URL,
@@ -110,11 +111,7 @@ class AppleWalletRegistrationRequest(BaseModel):
 
 
 def require_pharmacy_admin(user: models.User):
-    if user.role not in {"superadmin", "admin", "pharmacy_admin"}:
-        raise HTTPException(
-            status_code=403,
-            detail="Solo Farmacia Administrador puede cargar ventas de doctor",
-        )
+    access.require_any(user, access.DOCTORS)
 
 
 def parse_birth_date(value: Optional[str]):

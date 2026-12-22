@@ -1,5 +1,3 @@
-import os
-from secrets import compare_digest
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -8,6 +6,7 @@ from pydantic import BaseModel, EmailStr
 from typing import Optional
 
 from database import SessionLocal
+import pharmacy_access as access
 from dependencies import get_current_user
 from auth import hash_password
 from models import (
@@ -106,16 +105,6 @@ class ResetAnyUserPasswordRequest(BaseModel):
 
 class PharmacyAccessRequest(BaseModel):
     module: str
-    code: str
-
-
-PHARMACY_ACCESS_ENV = {
-    "marketplace": "FARMACIA_MARKETPLACE_ACCESS_CODE",
-    "pharmacy_admin": "FARMACIA_ADMIN_ACCESS_CODE",
-    "pharmacy_logistics": "FARMACIA_LOGISTICA_ACCESS_CODE",
-    "pharmacy_points": "FARMACIA_PUNTOS_ACCESS_CODE",
-    "doctor_prescriber": "FARMACIA_DOCTOR_PRESCRIPTOR_ACCESS_CODE",
-}
 
 
 def get_db():
@@ -137,20 +126,6 @@ def require_superadmin(current_user: User):
         raise HTTPException(
             status_code=403,
             detail="Acceso solo para superadmin",
-        )
-
-
-def require_pharmacy_access(current_user: User):
-    if not current_user:
-        raise HTTPException(status_code=401, detail="No autenticado")
-
-    if not getattr(current_user, "is_active", True):
-        raise HTTPException(status_code=403, detail="Usuario inactivo")
-
-    if current_user.role not in {"superadmin", "admin", "pharmacy_admin"}:
-        raise HTTPException(
-            status_code=403,
-            detail="Acceso solo para Control Maestro o Farmacia Mayu",
         )
 
 
@@ -264,20 +239,8 @@ def verify_pharmacy_access(
     payload: PharmacyAccessRequest,
     current_user: User = Depends(get_current_user),
 ):
-    require_pharmacy_access(current_user)
-
-    environment_key = PHARMACY_ACCESS_ENV.get(payload.module)
-    if environment_key is None:
-        raise HTTPException(status_code=400, detail="Módulo de Farmacia inválido")
-
-    expected = os.getenv(environment_key, "").strip()
-    if not expected:
-        raise HTTPException(status_code=503, detail="Acceso sin configurar en Render")
-
-    submitted = payload.code.strip()
-    if not submitted or not compare_digest(submitted.encode(), expected.encode()):
-        raise HTTPException(status_code=403, detail="Código incorrecto")
-
+    # Compatibility for cached clients. Only the current account grants access.
+    access.require_any(current_user, payload.module)
     return {"approved": True}
 
 

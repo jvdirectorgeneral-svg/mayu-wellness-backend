@@ -27,7 +27,8 @@ class PharmacyDeclineTests(unittest.TestCase):
             models.MarketplaceStockPool, models.MembershipPayment, models.MarketplaceOrder)])
         self.db = db = Session(engine, autoflush=False)
         self.addCleanup(db.close)
-        self.admin = SimpleNamespace(id=5, role="pharmacy_admin", is_active=True)
+        self.admin = SimpleNamespace(id=5, role="pharmacy_admin", is_active=True,
+                                     pharmacy_modules=frozenset({"pharmacy_admin"}))
         db.add_all([models.MarketplaceCategory(id=1, name="Aceites esenciales"),
                     models.MarketplaceCategory(id=2, name="Alimentos funcionales"),
                     models.MarketplaceStockPool(id=1, unit="ml", name="Aceite", balance=100)])

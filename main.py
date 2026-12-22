@@ -28,6 +28,7 @@ from paypal_subscriptions import router as paypal_subscriptions_router
 from superadmin import router as superadmin_router
 from marketing import router as marketing_router
 from marketing_uploads import router as marketing_uploads_router
+from pharmacy_access import router as pharmacy_access_router
 from marketplace import router as marketplace_router
 from education import router as education_router
 from education_orders import router as education_orders_router
@@ -376,6 +377,7 @@ app.include_router(paypal_subscriptions_router)
 app.include_router(superadmin_router)
 app.include_router(marketing_router)
 app.include_router(marketing_uploads_router)
+app.include_router(pharmacy_access_router)
 app.include_router(marketplace_router)
 app.include_router(education_router)
 app.include_router(education_orders_router)

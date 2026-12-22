@@ -22,7 +22,8 @@ class CatalogTests(unittest.TestCase):
         Base.metadata.create_all(engine, tables=[x.__table__ for x in (models.MarketplaceCategory, Product, Variant, Pool)])
         self.db = Session(engine, autoflush=False)
         self.addCleanup(self.db.close)
-        self.admin = SimpleNamespace(role='pharmacy_admin', is_active=True)
+        self.admin = SimpleNamespace(role='pharmacy_admin', is_active=True,
+                                     pharmacy_modules=frozenset({"marketplace"}))
         for k,n in [(1,'Aceites esenciales'),(2,'Polvos'),(3,'Cápsulas'),(4,'Otros')]:
             self.db.add(models.MarketplaceCategory(id=k,name=n))
         self.db.commit()

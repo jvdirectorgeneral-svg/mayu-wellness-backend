@@ -39,6 +39,7 @@ from auth import (
     verify_password,
 )
 from database import get_db
+import pharmacy_access as access
 from dependencies import get_current_user
 from marketing import send_push_notification
 from member_cards import (
@@ -212,11 +213,7 @@ def pharmacy_customer_admin_dict(customer, card=None):
 
 
 def require_pharmacy_admin(user: models.User):
-    if user.role not in {"superadmin", "admin", "pharmacy_admin"}:
-        raise HTTPException(
-            status_code=403,
-            detail="Solo Farmacia Administrador puede acreditar puntos",
-        )
+    access.require_any(user, access.POINTS)
 
 
 def customer_to_dict(customer: models.PharmacyCustomer):

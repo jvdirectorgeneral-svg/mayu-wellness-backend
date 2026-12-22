@@ -81,8 +81,10 @@ class PharmacyOrderEmailsTest(unittest.TestCase):
         sent = self.enterContext(patch.object(mail, 'safe_send_email', return_value=True))
         roles_push = self.enterContext(patch.object(market, 'safe_send_push_to_roles'))
         customer_push = self.enterContext(patch.object(mail, 'safe_send_push_to_user'))
-        admin = SimpleNamespace(id=1, role='pharmacy_admin')
-        stockroom = SimpleNamespace(id=2, role='pharmacy_logistics')
+        admin = SimpleNamespace(id=1, role='pharmacy_admin', is_active=True,
+                                pharmacy_modules=frozenset({"pharmacy_admin"}))
+        stockroom = SimpleNamespace(id=2, role='pharmacy_logistics', is_active=True,
+                                    pharmacy_modules=frozenset({"pharmacy_logistics"}))
         instant = datetime(2026, 12, 9, 3, 30)
         order = models.MarketplaceOrder(order_code='DEMO-9', customer_name='Demo',
             customer_phone='000', customer_email='test@example.invalid', created_at=instant,

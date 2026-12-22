@@ -24,9 +24,11 @@ class ManualPayments(unittest.TestCase):
                     models.MarketplaceOrderTrackingHistory,models.MembershipPayment):
             cls.__table__.create(eng)
         self.db = self.enterContext(Session(eng, autoflush=False))
-        self.admin = SimpleNamespace(id=3,role="pharmacy_admin", is_active=True)
+        self.admin = SimpleNamespace(id=3,role="pharmacy_admin", is_active=True,
+                                     pharmacy_modules=frozenset({"pharmacy_admin", "marketplace"}))
         self.buyer = SimpleNamespace(id=8,role="customer",is_active=True)
-        self.stockroom = SimpleNamespace(id=4, role="pharmacy_logistics",is_active=True)
+        self.stockroom = SimpleNamespace(id=4, role="pharmacy_logistics",is_active=True,
+                                         pharmacy_modules=frozenset({"pharmacy_logistics"}))
         self.db.add(models.MarketplaceCategory(id=2,name="Ficticia"))
         self.db.add(models.MarketplaceProduct(id=1,name="Prueba",category_id=2,price=3,stock=15))
         self.db.commit()

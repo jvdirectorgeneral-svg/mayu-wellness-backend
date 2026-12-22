@@ -18,6 +18,11 @@ from database import Base
 class User(Base):
     __tablename__ = "users"
 
+    @property
+    def pharmacy_modules(self):
+        from pharmacy_access import modules_for
+        return modules_for(self)
+
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
     email = Column(String, unique=True, nullable=False, index=True)
@@ -1684,3 +1689,14 @@ class TeamEmailChallenge(Base):
     sends = Column(Integer, nullable=False)
     failures = Column(Integer, nullable=False)
     locked_until = Column(DateTime, nullable=True)
+
+
+class PharmacyModuleAccess(Base):
+    """An empty list is an explicit revocation, distinct from an initial assignment."""
+    __tablename__ = "pharmacy_module_access"
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    account = Column(String(64), nullable=False)
+    modules = Column(JSON, nullable=False)
+    revision = Column(Integer, nullable=False)
+    updated_by = Column(Integer, nullable=False)
+    updated_at = Column(DateTime, nullable=False)

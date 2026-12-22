@@ -56,7 +56,8 @@ class MarketplaceInventoryFlowTests(unittest.TestCase):
             models.MarketplaceStockPool, models.MarketplaceStockPresentation,
         )]
         Base.metadata.create_all(engine, tables=tables)
-        pharmacy = SimpleNamespace(role="pharmacy_admin", is_active=True)
+        pharmacy = SimpleNamespace(role="pharmacy_admin", is_active=True,
+                                   pharmacy_modules=frozenset({"marketplace"}))
         variants = [
             ("Aceite esencial de Juniper", "5 ml", 1, 5),
             ("Aceite esencial de Juniper — 30 ml", "30 ml", 1, 30),

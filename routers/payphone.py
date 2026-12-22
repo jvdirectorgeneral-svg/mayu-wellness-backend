@@ -23,6 +23,7 @@ from pydantic import Field, StrictInt, BaseModel
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
+import pharmacy_access as access
 from dependencies import get_checkout_user, get_current_user
 import models
 from member_cards import get_or_create_card
@@ -140,10 +141,7 @@ def get_db():
 
 
 def require_payphone_pharmacy_admin(user: models.User):
-    if not user or not getattr(user, "is_active", True):
-        raise HTTPException(status_code=403, detail="Usuario no autorizado")
-    if user.role not in {"superadmin", "admin", "pharmacy_admin"}:
-        raise HTTPException(status_code=403, detail="Acceso solo para Farmacia Mayu")
+    access.require_any(user, access.ADMIN)
 
 
 class PayphoneCreateLinkRequest(BaseModel):

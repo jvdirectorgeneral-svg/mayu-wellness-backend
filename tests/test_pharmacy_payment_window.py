@@ -39,7 +39,8 @@ class CheckoutWindowTests(unittest.TestCase):
             models.MarketplaceProduct(id=2,name="Producto de prueba",category_id=2,stock=7,price=3),
         ])
         self.db.commit()
-        self.user = SimpleNamespace(id=1,name="Demo",phone="000",email="demo@example.invalid",role="pharmacy_admin",is_active=True)
+        self.user = SimpleNamespace(id=1,name="Demo",phone="000",email="demo@example.invalid",role="pharmacy_admin",is_active=True,
+                                    pharmacy_modules=frozenset({"pharmacy_admin"}))
         st = self.enterContext(ExitStack())
         for name in ("notify_pharmacy_new_order","send_pharmacy_order_received_email","send_pharmacy_payphone_request_alert","payphone_headers"):
             st.enter_context(patch.object(api,name,return_value={}))
@@ -145,7 +146,8 @@ class CheckoutWindowTests(unittest.TestCase):
         order = self.db.query(models.MarketplaceOrder).one()
         self.assertEqual((order.order_code,order.payment_status,order.payment_method,order.admin_verified),(self.ref,"pending","whatsapp",False))
         self.assertEqual(api.list_pending_pharmacy_payphone_payments(self.db,self.user)['items'],[])
-        staff=SimpleNamespace(id=7,role="pharmacy_logistics",is_active=True)
+        staff=SimpleNamespace(id=7,role="pharmacy_logistics",is_active=True,
+                              pharmacy_modules=frozenset({"pharmacy_logistics"}))
         self.assertFalse(market.get_admin_orders(self.db,staff)['items'])
         self.assertTrue(market.get_admin_orders(self.db,self.user)['items'][0]['continued_from_payphone'])
         for f in [api.admin_confirm_pharmacy_payphone_payment,api.admin_decline_pharmacy_payphone_payment]:
