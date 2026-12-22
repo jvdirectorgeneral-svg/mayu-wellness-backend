@@ -22,6 +22,7 @@ from google.auth.transport.requests import Request
 
 from database import SessionLocal
 from dependencies import get_current_user
+from team_access import require_marketing_user
 from models import (
     User,
     MarketingCampaign,
@@ -83,17 +84,6 @@ def get_db():
         yield db
     finally:
         db.close()
-
-
-def require_marketing_user(current_user: User):
-    if not current_user:
-        raise HTTPException(status_code=401, detail="No autenticado")
-
-    if not getattr(current_user, "is_active", True):
-        raise HTTPException(status_code=403, detail="Usuario inactivo")
-
-    if current_user.role != "marketing":
-        raise HTTPException(status_code=403, detail="Acceso solo para marketing")
 
 
 def configure_cloudinary():

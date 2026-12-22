@@ -1,8 +1,11 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 import team_email as team
+from team_access import is_control_master
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, ConfigDict, Field
 from typing import Optional
 from datetime import datetime, timedelta
 from database import SessionLocal
@@ -141,6 +144,17 @@ class StaffCreate(BaseModel):
     role: str
 
 
+class PharmacyBuyerLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    email: EmailStr
+
+
+class PharmacyBuyerTransfer(PharmacyBuyerLookup):
+    user_id: int = Field(gt=0)
+    name: str = Field(min_length=2, max_length=160)
+    cedula: str = Field(pattern=r"^[0-9]{10}$")
+
+
 class StaffUpdate(BaseModel):
     name: str
     email: EmailStr
@@ -261,6 +275,7 @@ def get_superadmin_profile(current_user: models.User = Depends(get_current_user)
     require_superadmin(current_user)
 
     return {
+        "can_choose_module": is_control_master(current_user),
         "id": current_user.id,
         "name": current_user.name,
         "email": current_user.email,
@@ -338,7 +353,8 @@ def update_superadmin_password(
 
 
 @router.get("/users")
-def get_users(db: Session = Depends(get_db)):
+def get_users(db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
+    require_superadmin(current_user)
     users = db.query(models.User).all()
     return {"users": [user_response(u) for u in users]}
 
@@ -664,6 +680,68 @@ def reset_password_with_code(
     }
 
 
+def _pharmacy_buyer(db: Session, email: str, *, lock=False):
+    query = db.query(models.User).filter(func.lower(func.trim(models.User.email)) == email)
+    if lock:
+        query = query.populate_existing().with_for_update()
+    matches = query.limit(2).all()
+    if not matches:
+        raise HTTPException(404, "No hay un comprador con ese correo. Para una cuenta nueva usa Crear.")
+    if len(matches) != 1:
+        raise HTTPException(409, "Hay más de un perfil con ese correo. Revisa las cuentas.")
+    buyer = matches[0]
+    if (buyer.role != "education_buyer" or buyer.status != "education_buyer"
+            or buyer.reference != "Marketplace Educación" or not buyer.cedula.startswith("EDU-")
+            or buyer.membership_active or buyer.membership_level is not None or not buyer.is_active):
+        raise HTTPException(409, "Solo puedes incorporar un perfil de compra sin membresía ni acceso al equipo.")
+    return buyer
+
+
+@router.post("/superadmin/internal-users/pharmacy-buyer/preview")
+def preview_pharmacy_buyer(
+    payload: PharmacyBuyerLookup, response: Response, db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    require_superadmin(current_user)
+    response.headers["Cache-Control"] = "no-store"
+    buyer = _pharmacy_buyer(db, payload.email.lower())
+    return {"user_id": buyer.id, "name": buyer.name, "email": buyer.email}
+
+
+@router.post("/superadmin/internal-users/pharmacy-buyer")
+def transfer_pharmacy_buyer(
+    payload: PharmacyBuyerTransfer, response: Response, db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    require_superadmin(current_user)
+    response.headers["Cache-Control"] = "no-store"
+    email = payload.email.lower()
+    buyer = _pharmacy_buyer(db, email, lock=True)
+    if buyer.id != payload.user_id or buyer.name.strip() != payload.name:
+        raise HTTPException(409, "El perfil cambió. Vuelve a buscar el correo y confirma los datos.")
+    if db.query(models.User.id).filter(func.trim(models.User.cedula) == payload.cedula).first():
+        raise HTTPException(409, "La cédula ya está registrada. Revisa las cuentas.")
+
+    # Keep the buyer ID and every order intact. Only the team email reset flow
+    # can establish the first usable password after conversion.
+    buyer.cedula = payload.cedula
+    buyer.email = email
+    buyer.role = "pharmacy_admin"
+    buyer.status = "staff"
+    buyer.password = hash_password(secrets.token_urlsafe(32))
+    db.query(models.TeamEmailChallenge).filter_by(user_id=buyer.id).delete(synchronize_session=False)
+    reset = models.PasswordResetCode
+    db.query(reset).filter(or_(reset.user_id == buyer.id, func.lower(reset.email) == email),
+                           reset.used.is_(False)).update({"used": True}, synchronize_session=False)
+    result = {"user_id": buyer.id, "role": buyer.role}
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "El correo o la cédula ya están registrados. Revisa las cuentas.") from None
+    return result
+
+
 @router.post("/superadmin/internal-users")
 def create_staff(
     payload: StaffCreate,
@@ -680,7 +758,10 @@ def create_staff(
             detail="Rol inválido. Solo se permite admin, supervisor, logistics, marketing, pharmacy_admin o education_admin",
         )
 
-    if db.query(models.User).filter(models.User.email == payload.email.strip().lower()).first():
+    existing = db.query(models.User).filter(func.lower(models.User.email) == payload.email.strip().lower()).first()
+    if existing:
+        if role == "pharmacy_admin" and existing.role == "education_buyer":
+            raise HTTPException(409, "Este correo tiene un perfil de compra. Usa Pasar a Mayu Team para revisarlo.")
         raise HTTPException(status_code=400, detail="El correo ya está registrado")
 
     if db.query(models.User).filter(models.User.cedula == payload.cedula.strip()).first():
