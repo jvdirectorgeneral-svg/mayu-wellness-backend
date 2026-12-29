@@ -17,6 +17,9 @@ _GROUPS = (
     ((264, 265, 266), 5, "7e42e49c9b4fce581433077e", "neuro-assistant.webp"),
     ((273, 274, 275), 5, "5c98dcd041101114e2534af0", "inmunoannua.webp"),
     ((276, 277, 278), 5, "851664453bb6a01a0f298a80", "pea.webp"),
+    ((282,), 5, "899b32315649da23929479c4", "canamo-oil-30.webp"),
+    ((283,), 15, "4005720451c149ddfac4a4b6", "gummies-40.webp"),
+    ((286,), 15, "0ccf2851e64179008d30ec43", "cannabrain-tea.webp"),
     ((289, 290, 291), 5, "40066bd3eda55acaf1ded56f", "cbg-10.webp"),
 )
 PHOTOS = frozenset(filename for _, _, _, filename in _GROUPS)
