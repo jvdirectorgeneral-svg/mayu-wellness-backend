@@ -1,4 +1,5 @@
 from fastapi.responses import FileResponse
+import pharmacy_public_oils as public_oils
 from marketplace_email_style import EMAIL_FONT_DIR, marketplace_email
 from pharmacy_offers import active_offers, catalog_offer, quantities, price_line
 from pharmacy_shipping import DESTINATION_DESCRIPTION, validate_shipping_channel
@@ -1125,6 +1126,16 @@ def delete_category(
     }
 
 
+@router.get(public_oils.PHOTO_PATH + "/{filename}", response_class=FileResponse)
+def public_oil_photo(filename: str):
+    if filename not in public_oils.PHOTOS:
+        raise HTTPException(status_code=404, detail="Fotografía no encontrada")
+    return FileResponse(
+        public_oils.PHOTO_DIR / filename, media_type="image/webp",
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=604800"},
+    )
+
+
 @router.get("/products")
 def get_public_products(
     category_id: Optional[int] = None,
@@ -1138,12 +1149,14 @@ def get_public_products(
         query = query.filter(models.MarketplaceProduct.category_id == category_id)
 
     if search and search.strip():
-        clean_search = f"%{search.strip()}%"
-        query = query.filter(models.MarketplaceProduct.name.ilike(clean_search))
+        query = query.filter(public_oils.search_products(models.MarketplaceProduct, search.strip()))
 
     products = query.order_by(models.MarketplaceProduct.id.desc()).all()
 
-    return {"items": [product_to_dict(p, include_suggested_dose=False) for p in products]}
+    return {"items": [
+        public_oils.public_listing(product_to_dict(p, include_suggested_dose=False))
+        for p in products
+    ]}
 
 
 @router.get("/admin/products", description="Inventario general por producto. Saldo físico en cápsulas, gramos o ml por producto. Las pruebas anteriores al inventario real no reponen existencias.")
